@@ -158,6 +158,56 @@ test('#235 诊断串只记 code/status，不落 message 正文', () => {
   assert.equal(describeActorFailure({ code: 'TIMEOUT' }), 'code=TIMEOUT')
 })
 
+// #296：调查 replay；只注入 Host 事实，不访问真实 provider 或 Session。
+for (const inspection of ['safe', 'waiting', 'unsafe'] as const) {
+  for (const sample of [
+    { code: 'RATE_LIMIT', status: 429, eligible: true },
+    { code: 'QUOTA', status: 429, eligible: false },
+    { code: 'RATE_LIMIT', status: 424, eligible: false },
+    { code: 'RATE_LIMIT', eligible: false },
+    { code: 'SERVER', status: 503, eligible: true },
+  ]) {
+    test(`#296 ${inspection} × ${sample.code}/${sample.status ?? 'absent'} 的闭包和切备对照`, async () => {
+      const h = harness()
+      try {
+        await h.start()
+        const worker = await h.toWorker()
+        const before = await h.row()
+        const spawned = h.spawns.length
+        const failure = endOf({ kind: 'error', error: {
+          message: 'synthetic failure, not a historical event', code: sample.code,
+          ...(sample.status === undefined ? {} : { status: sample.status }),
+        } })
+        h.setInspection(inspection)
+        await h.engine.handleTurnEnded('ws', worker, failure.text, failure.facts)
+        const row = await h.row()
+        const switched = inspection === 'safe' && sample.eligible
+        assert.equal(row.run.status, inspection === 'waiting' || switched ? 'running' : 'blocked')
+        assert.equal(row.run.roleRoutes?.worker?.autoSwitches ?? 0, switched ? 1 : 0)
+        assert.equal(h.spawns.length - spawned, switched ? 1 : 0)
+        assert.equal(row.execution.executionId, before.execution.executionId)
+        if (inspection === 'waiting') assert.deepEqual(row.execution, before.execution)
+        if (inspection === 'unsafe') {
+          assert.match(row.execution.blockReason!, /not safely closed/)
+          assert.doesNotMatch(row.execution.blockReason!, /RATE_LIMIT|QUOTA|SERVER/)
+          // BLOCK 后即使安全且收到合格失败，迟到事件也不会补切或刷新预算。
+          h.setInspection('safe')
+          await h.engine.handleTurnEnded('ws', worker, FAILOVER_503.text, FAILOVER_503.facts)
+          assert.deepEqual(await h.row(), row)
+        }
+        if (switched) {
+          // 重复旧 Turn 不得二次切备；当前备用再失败才 BLOCK。
+          await h.engine.handleTurnEnded('ws', worker, failure.text, failure.facts)
+          assert.equal(h.spawns.length - spawned, 1)
+          await h.engine.handleTurnEnded('ws', await h.caller(), failure.text, failure.facts)
+          assert.equal((await h.row()).run.status, 'blocked')
+          assert.equal((await h.row()).run.roleRoutes?.worker?.autoSwitches, 1)
+        }
+      } finally { h.close() }
+    })
+  }
+}
+
 // ---- 路由阶段解析 ----
 
 test('#235 resolveRoleModel：主/备/人工三态各自生效，缺省状态保持旧优先级', () => {
@@ -306,6 +356,7 @@ function harness(config: WorkflowConfig = CONFIG, traceDir?: string, lifecycle?:
   const spawns: Spawn[] = []
   const messages: string[] = []
   let serial = 0
+  let inspection: 'safe' | 'waiting' | 'unsafe' = 'safe'
   let store = new StateStore(home)
 
   function build(forStore: StateStore): WorkflowEngine {
@@ -327,7 +378,7 @@ function harness(config: WorkflowConfig = CONFIG, traceDir?: string, lifecycle?:
       async drainJudge() {},
       async drainRoleActor() {},
       async compactRoleActor() { throw new Error('no cross-node boundary in this fixture') },
-      async safeToInspect() { return 'safe' as const },
+      async safeToInspect() { return inspection },
       ...(lifecycle === undefined ? {} : { dispatchLifecycle: lifecycle }),
     }
     const engine = new WorkflowEngine({
@@ -342,6 +393,7 @@ function harness(config: WorkflowConfig = CONFIG, traceDir?: string, lifecycle?:
   let engine = build(store)
   const h = {
     home, spawns, messages,
+    setInspection(value: typeof inspection) { inspection = value },
     get store() { return store },
     get engine() { return engine },
     async row() { return (await store.get('ws'))! },
