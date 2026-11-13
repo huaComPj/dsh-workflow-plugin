@@ -21,17 +21,16 @@ export const PHASE_LABELS = {
  * 单个工作单 → 画布节点叠加态（#252）：BLOCK 原因优先（引擎可能停在任一时相），
  * 其次是当前焦点、终态完成、其余按 phase。无工作单返回 null（节点未运行）。
  */
-export function monitorNodeState(execution) {
+export function monitorNodeState(execution, entryOrdinal = 1) {
   if (execution === null || execution === undefined) return null
   const [phaseLabel, phaseClass] = phaseOf(execution.phase)
-  const visit = typeof execution.visit === 'number' ? execution.visit : 1
-  const redo = visit > 1
-  const redoDetail = redo ? `第 ${visit} 次执行` : ''
+  const redo = entryOrdinal > 1
+  const redoDetail = redo ? `第 ${entryOrdinal} 次执行` : ''
   const blocked = typeof execution.blockReason === 'string' && execution.blockReason !== ''
-  if (blocked) return { className: 'wf-node-blocked', badge: 'BLOCK', detail: [execution.blockReason, redoDetail].filter(Boolean).join(' · '), phaseClass, visit, redo }
-  if (execution.current === true) return { className: 'wf-node-current', badge: '当前', detail: redoDetail, phaseClass, visit, redo }
-  if (execution.phase === 'exited') return { className: 'wf-node-completed', badge: phaseLabel, detail: redoDetail, phaseClass, visit, redo }
-  return { className: `wf-node-${execution.phase}`, badge: phaseLabel, detail: redoDetail, phaseClass, visit, redo }
+  if (blocked) return { className: 'wf-node-blocked', badge: 'BLOCK', detail: [execution.blockReason, redoDetail].filter(Boolean).join(' · '), phaseClass, entryOrdinal, redo }
+  if (execution.current === true) return { className: 'wf-node-current', badge: '当前', detail: redoDetail, phaseClass, entryOrdinal, redo }
+  if (execution.phase === 'exited') return { className: 'wf-node-completed', badge: phaseLabel, detail: redoDetail, phaseClass, entryOrdinal, redo }
+  return { className: `wf-node-${execution.phase}`, badge: phaseLabel, detail: redoDetail, phaseClass, entryOrdinal, redo }
 }
 
 /**
@@ -94,12 +93,25 @@ export function resumeFollow() {
 
 const EMPTY_LAYOUT = { version: 1, main: {}, children: {} }
 
+// RPC 的完整 nodes 按全局 visit 升序；先计数再筛选，历史首行不随重访变成总次数。
+function nodeEntryOrdinals(nodes) {
+  const ordinals = new Map()
+  const entered = new Map()
+  for (const node of nodes) {
+    const scope = `${node?.workflowId}/${node?.nodeId}`
+    const ordinal = (entered.get(scope) ?? 0) + 1
+    entered.set(scope, ordinal)
+    ordinals.set(node, ordinal)
+  }
+  return ordinals
+}
+
 /**
  * run 投影 → 画布模型（#252）：每个流程一份 def（nodes 为对象，NodeCanvas 形状）
  * + 坐标（服务端布局；缺失由画布按网格补位）+ 每节点最新 visit 的叠加态。
  * 当前焦点所在流程作为默认显示流程。
  */
-function graphOf(run) {
+function graphOf(run, ordinals) {
   const latest = new Map()
   for (const node of run.nodes ?? []) {
     const key = `${node.workflowId}/${node.nodeId}`
@@ -117,7 +129,8 @@ function graphOf(run) {
       if (node.programId !== undefined) execution.programId = node.programId
       if (node.childWorkflowId !== undefined) execution.workflowId = node.childWorkflowId
       nodes[node.id] = { execution, results: node.results, onReturn: node.onReturn }
-      const state = monitorNodeState(latest.get(`${id}/${node.id}`))
+      const latestExecution = latest.get(`${id}/${node.id}`)
+      const state = monitorNodeState(latestExecution, ordinals.get(latestExecution))
       // 服务端按当前配置/恢复阶段解析路由，含未派发节点；显式标配置，不冒充派发快照或下次实派。
       // Program/Child 不伪造模型，缺字段由 modelTextOf 降级为空。
       const modelText = node.kind === 'actor-task' ? modelTextOf(node.model) : ''
@@ -270,7 +283,7 @@ export function currentExecutionView(run, ctx = {}) {
   // 终态：活动相文案换成 Run 终态标签（终止位置可查，但不冒充活跃执行）。
   const endLabel = ctx.statusLabel ?? (run?.status === 'completed' ? '已完成' : '已终止')
   const settle = status => (terminal && status.active ? endLabel : status.text)
-  const visit = typeof node.visit === 'number' ? node.visit : 1
+  const entryOrdinal = (ctx.ordinals ?? nodeEntryOrdinals(nodes)).get(node) ?? 1
   const actorTask = kind === 'actor-task'
   const targetText = targetTextOf(def)
   return {
@@ -281,7 +294,7 @@ export function currentExecutionView(run, ctx = {}) {
     workflowId: node.workflowId,
     nodeId: node.nodeId,
     workflowLabel: node.workflowId === run?.workflowId ? '主流程' : `子流程 ${node.workflowId}`,
-    visitText: visit > 1 ? `第 ${visit} 次` : '',
+    visitText: entryOrdinal > 1 ? `第 ${entryOrdinal} 次` : '',
     phaseLabel,
     phaseClass,
     blocked,
@@ -354,17 +367,7 @@ export function monitorRecordsView(run, ctx = {}) {
   })
   // 活跃当前节点由上方当前执行卡承载，主表不重复占一行；终态没有当前执行，末次记录照常保留。
   const visible = terminal ? ordered : ordered.filter(node => node?.current !== true)
-  // 进入序号从记录自身推导：工作单 visit 是 Run 全局步进（后继=末次 visit+1），
-  // 线性流第 2 个节点首次进入仍是 visit=2，不能当「第 2 次进入」（#275 L16）。
-  const ordinals = new Map()
-  const entered = new Map()
-  // nodes 原始顺序 = visit 升序（进入先后）；不能用表格倒序推序号，否则最新进入会变成第 1 次。
-  for (const node of nodes) {
-    const scope = `${node?.workflowId}/${node?.nodeId}`
-    const ordinal = (entered.get(scope) ?? 0) + 1
-    entered.set(scope, ordinal)
-    ordinals.set(node, ordinal)
-  }
+  const ordinals = ctx.ordinals ?? nodeEntryOrdinals(nodes)
   return visible.map(node => {
     const ordinal = ordinals.get(node) ?? 1
     const def = flows[node.workflowId]?.nodes?.find(candidate => candidate.id === node.nodeId) ?? null
@@ -510,6 +513,7 @@ export function monitorViewModel(payload, options = {}) {
     .map(role => `${role.role}=${role.model?.modelId ?? '?'}${role.model?.provider ? `@${role.model.provider}` : ''}`)
     .join('、')
   const nodes = run.nodes ?? []
+  const ordinals = nodeEntryOrdinals(nodes)
   // 开始时间取首个工作单的进入时刻（不新增持久化字段）；终态用最后工作单的退出时刻。
   const startedAt = typeof nodes[0]?.enteredAt === 'string' ? nodes[0].enteredAt : null
   const startedMs = startedAt === null ? Number.NaN : Date.parse(startedAt)
@@ -537,12 +541,12 @@ export function monitorViewModel(payload, options = {}) {
       businessReturn: run.businessReturn ? `${run.businessReturn.name}` : null,
       launchPrompt: run.launchPrompt ?? '',
       roles,
-      graph: graphOf(run),
+      graph: graphOf(run, ordinals),
     },
     // #274：当前执行卡独立于选中详情/流程选择，始终指向当前（或结束）工作单。
-    currentExecution: currentExecutionView(run, { terminal, statusLabel }),
+    currentExecution: currentExecutionView(run, { terminal, statusLabel, ordinals }),
     // #275：执行记录表（每次进入一行；多轮提交/判定在下钻里）。
-    records: monitorRecordsView(run, { terminal, now }),
+    records: monitorRecordsView(run, { terminal, now, ordinals }),
     nodes: nodes.map(node => {
       const [phaseLabel, phaseClass] = phaseOf(node.phase)
       const def = run.flows?.[node.workflowId]?.nodes?.find(candidate => candidate.id === node.nodeId)
@@ -551,7 +555,7 @@ export function monitorViewModel(payload, options = {}) {
         key: `${node.workflowId}/${node.nodeId}#${node.visit}`,
         executionId: node.executionId ?? null,
         label: `${node.workflowId} / ${node.nodeId}`,
-        visit: node.visit,
+        entryOrdinal: ordinals.get(node) ?? 1,
         phaseLabel,
         phaseClass,
         role: def?.role ?? null,

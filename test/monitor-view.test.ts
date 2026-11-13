@@ -3,7 +3,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { buildClientBundle } from '../web-client/build.mjs'
-import { monitorViewModel, monitorErrorState, monitorPollingContinues, monitorStatusPayload, monitorCallPath, monitorNodeState, initialFollowState, monitorFollowView, selectFlow, resumeFollow, PHASE_LABELS, monitorRecordsView, RECORD_COLUMNS, RECORD_PENDING, RECORD_JUDGE_PENDING, RECORD_NOT_APPLICABLE, RECORD_SCHEDULED, MODEL_MISSING } from '../web-client/src/monitor-view.js'
+import { monitorViewModel, monitorErrorState, monitorPollingContinues, monitorStatusPayload, monitorCallPath, initialFollowState, monitorFollowView, selectFlow, resumeFollow, PHASE_LABELS, monitorRecordsView, RECORD_COLUMNS, RECORD_PENDING, RECORD_JUDGE_PENDING, RECORD_NOT_APPLICABLE, RECORD_SCHEDULED, MODEL_MISSING } from '../web-client/src/monitor-view.js'
 
 const STARTED_AT = '2026-10-25T04:00:00.000Z'
 
@@ -72,8 +72,8 @@ test('#252 monitorViewModel：运行图模型（节点 decoration/布局/子流�
   assert.equal(main.decorations.plan.badge, PHASE_LABELS.exited[0])
   assert.equal(main.decorations.review.badge, 'BLOCK')
   assert.equal(main.decorations.review.className, 'wf-node-blocked')
-  assert.equal(main.decorations.review.detail, '等待授权 · 第 2 次执行')
-  assert.equal(main.decorations.review.redo, true)
+  assert.equal(main.decorations.review.detail, '等待授权')
+  assert.equal(main.decorations.review.redo, false)
   assert.equal(main.decorations.plan.redo, false)
   // 子流程单独成图，坐标来自 children 表，无执行时无装饰。
   const sub = graph.flows[1]
@@ -159,15 +159,113 @@ test('#253 自动跟随状态机：默认跟随当前流程，手动切换暂停
   assert.deepEqual(monitorFollowView(resumeFollow(), 'grand'), { mode: 'following', activeFlowId: 'grand', showReturn: false })
 })
 
-test('#253 重做 visit：第二次及以上标记 redo 并展示「第 N 次执行」', () => {
-  const first = monitorNodeState({ workflowId: 'test', nodeId: 'plan', executionId: 'e1', visit: 1, revision: 1, phase: 'exited', blockReason: null, enteredAt: STARTED_AT, exitedAt: null, current: false })
-  assert.equal(first.redo, false)
-  assert.equal(first.detail, '')
-  const redo = monitorNodeState({ workflowId: 'test', nodeId: 'review', executionId: 'e2', visit: 3, revision: 1, phase: 'working', blockReason: null, enteredAt: STARTED_AT, exitedAt: null, current: true })
-  assert.equal(redo.redo, true)
-  assert.equal(redo.detail, '第 3 次执行')
-  assert.equal(redo.className, 'wf-node-current')
-  assert.equal(redo.phaseClass, 'phase-working')
+test('#284 顺序进入不同节点：四处展示均为首次，不把全局 visit 当重做', () => {
+  const payload = structuredClone(RUN_PAYLOAD)
+  payload.run.nodes = payload.run.nodes.slice(0, 2)
+  const before = structuredClone(payload)
+  const view = monitorViewModel(payload)
+  assert.equal(view.currentExecution.executionId, 'e2')
+  assert.equal(view.currentExecution.visitText, '')
+  const main = view.run.graph.flows[0]
+  assert.equal(main.decorations.review.redo, false)
+  assert.equal(main.decorations.review.detail, '等待授权')
+  assert.equal(main.decorations.report, undefined, '未运行程序节点没有 redo 装饰')
+  assert.deepEqual(view.nodes.map(node => [node.executionId, node.entryOrdinal, node.key]), [
+    ['e1', 1, 'test/plan#1'], ['e2', 1, 'test/review#2'],
+  ])
+  const ended = monitorViewModel({ ...payload, run: { ...payload.run, status: 'completed', callStack: [] } })
+  assert.equal(ended.currentExecution.visitText, '')
+  assert.deepEqual(ended.records.map(record => [record.key, record.visit, record.visitText]), [
+    ['e2', 1, ''], ['e1', 1, ''],
+  ])
+  assert.deepEqual(payload, before, '展示推导不修改输入或全局 visit')
+})
+
+test('#284 回边及稀疏 visit：最新进入为第二次，历史第一次和身份不变', () => {
+  for (const visit of [3, 9]) {
+    const payload = structuredClone(RUN_PAYLOAD)
+    payload.run.nodes = payload.run.nodes.slice(0, 2).map(node => ({ ...node, current: false, blockReason: null }))
+    payload.run.nodes.push({ ...payload.run.nodes[0], executionId: 'e3', visit, phase: 'working', current: true, enteredAt: '2026-10-25T04:02:00.000Z', exitedAt: null })
+    payload.run.callStack = [{ workflowId: 'test', nodeId: 'plan', executionId: 'e3' }]
+    const before = structuredClone(payload)
+    const view = monitorViewModel(payload)
+    assert.equal(view.currentExecution.executionId, 'e3')
+    assert.equal(view.currentExecution.visitText, '第 2 次')
+    const redo = view.run.graph.flows[0].decorations.plan
+    assert.equal(redo.redo, true)
+    assert.equal(redo.detail, '第 2 次执行')
+    assert.equal(redo.className, 'wf-node-current')
+    assert.equal(redo.phaseClass, 'phase-working')
+    assert.deepEqual(view.nodes.map(node => [node.executionId, node.entryOrdinal, node.key]), [
+      ['e1', 1, 'test/plan#1'], ['e2', 1, 'test/review#2'], ['e3', 2, `test/plan#${visit}`],
+    ])
+    assert.deepEqual(view.records.map(record => [record.key, record.visit, record.visitText]), [['e2', 1, ''], ['e1', 1, '']])
+    for (const status of ['completed', 'terminated']) {
+      const terminal = monitorViewModel({ ...payload, run: { ...payload.run, status,
+        callStack: status === 'completed' ? [] : payload.run.callStack,
+        nodes: payload.run.nodes.map(node => ({ ...node, current: status === 'terminated' && node.current })),
+      } })
+      assert.equal(terminal.currentExecution.heading, '结束位置')
+      assert.equal(terminal.currentExecution.active, false)
+      assert.equal(terminal.currentExecution.visitText, '第 2 次')
+      assert.deepEqual(terminal.records.map(record => [record.key, record.visit]), [['e3', 2], ['e2', 1], ['e1', 1]])
+    }
+    assert.deepEqual(payload, before)
+  }
+})
+
+test('#284 主子流程隔离：重复调用及递归按 Run 累计，返回后继仍首次', () => {
+  for (const recursive of [false, true]) {
+    const payload = structuredClone(RUN_PAYLOAD)
+    payload.run.flows.sub.nodes = [{ id: 'plan', kind: 'actor-task', role: 'reviewer' }, { id: 'child', kind: 'child-workflow', childWorkflowId: 'sub' }]
+    payload.run.flows.sub.startNode = 'plan'
+    const route = [['test', 'plan'], ['test', 'child'], ['sub', 'plan'], [recursive ? 'sub' : 'test', 'child'], ['sub', 'plan']]
+    payload.run.nodes = route.map(([workflowId, nodeId], i) => ({ ...payload.run.nodes[0], workflowId, nodeId,
+      executionId: `s${i + 1}`, visit: i + 1, phase: i === 4 ? 'working' : 'exited', current: i === 4,
+      enteredAt: `2026-10-25T04:0${i}:00.000Z`, exitedAt: i === 4 ? null : `2026-10-25T04:0${i + 1}:00.000Z`,
+    }))
+    payload.run.callStack = [payload.run.nodes[recursive ? 1 : 3], ...(recursive ? [payload.run.nodes[3]] : []), payload.run.nodes[4]]
+      .map(({ workflowId, nodeId, executionId }) => ({ workflowId, nodeId, executionId }))
+    const view = monitorViewModel(payload)
+    assert.equal(view.currentExecution.executionId, 's5')
+    assert.equal(view.currentExecution.visitText, '第 2 次')
+    assert.deepEqual(view.nodes.map(node => node.entryOrdinal), recursive ? [1, 1, 1, 1, 2] : [1, 1, 1, 2, 2])
+    assert.equal(view.run.graph.flows[0].decorations.plan.redo, false, '不同流程同名 plan 不合并')
+    assert.equal(view.run.graph.flows[1].decorations.plan.detail, '第 2 次执行')
+    assert.equal(view.records.find(record => record.key === 's3').visitText, '', '子流程旧进入仍为首次')
+    // 子流程返回会新建主流程后继；全局第六个工作单不是 review 的第六次。
+    payload.run.nodes[4] = { ...payload.run.nodes[4], current: false, phase: 'exited' }
+    payload.run.nodes.push({ ...payload.run.nodes[4], workflowId: 'test', nodeId: 'review', executionId: 's6', visit: 6, current: true, phase: 'working', enteredAt: '2026-10-25T04:05:00.000Z' })
+    payload.run.callStack = [{ workflowId: 'test', nodeId: 'review', executionId: 's6' }]
+    const returned = monitorViewModel(payload)
+    assert.equal(returned.currentExecution.visitText, '')
+    assert.equal(returned.run.graph.flows[0].decorations.review.redo, false)
+    assert.equal(returned.nodes.at(-1).entryOrdinal, 1)
+    assert.equal(returned.records.find(record => record.key === 's5').visitText, '第 2 次进入')
+  }
+})
+
+test('#284 同一工作单多轮不加进入次数，切换 Run 不串计数', () => {
+  const payload = structuredClone(RUN_PAYLOAD)
+  payload.run.nodes = payload.run.nodes.slice(0, 2)
+  payload.run.nodes[1] = { ...payload.run.nodes[1], revision: 12, nodeToken: 'resumed-token',
+    dispatch: { provider: 'p', modelId: 'replacement-actor' }, judge: { provider: 'p', modelId: 'replacement-judge' },
+    history: { rounds: [
+      { claimId: 'c1', result: 'ok', judgment: { result: 'REJECT' } },
+      { claimId: 'c2', result: 'ok', judgment: { result: 'ACCEPT' } },
+    ], abandoned: [{ at: null, dispatch: { provider: 'p', modelId: 'old-actor' } }], switches: [{ role: 'judge', at: null }] },
+  }
+  const view = monitorViewModel(payload)
+  assert.equal(view.currentExecution.visitText, '')
+  assert.equal(view.run.graph.flows[0].decorations.review.redo, false)
+  assert.deepEqual(view.nodes.map(node => node.entryOrdinal), [1, 1])
+  const terminal = monitorViewModel({ ...payload, run: { ...payload.run, status: 'terminated' } })
+  assert.deepEqual(terminal.records.map(record => [record.key, record.visit]), [['e2', 1], ['e1', 1]])
+  assert.equal(terminal.records[0].roundCountText, '共 2 轮')
+  const nextRun = monitorViewModel({ ...payload, run: { ...payload.run, runId: 'r2', nodes: [{ ...payload.run.nodes[1], executionId: 'new-e1', visit: 1 }] } })
+  assert.equal(nextRun.currentExecution.visitText, '')
+  assert.equal(nextRun.nodes[0].entryOrdinal, 1)
+  assert.equal(nextRun.run.graph.flows[0].decorations.review.redo, false)
 })
 
 test('#254 monitorViewModel：活跃 Run 切换器（#263 已删除 recent 摘要链）', () => {
@@ -364,7 +462,7 @@ test('#274 currentExecutionView：Actor/Judge 模型·来源·状态 + 节点/�
   })
   const view = monitorViewModel(payload)
   const card = view.currentExecution
-  assert.deepEqual([card.heading, card.active, card.nodeId, card.workflowLabel, card.visitText], ['当前节点', true, 'review', '主流程', '第 2 次'])
+  assert.deepEqual([card.heading, card.active, card.nodeId, card.workflowLabel, card.visitText], ['当前节点', true, 'review', '主流程', ''])
   assert.deepEqual([card.phaseLabel, card.blocked, card.blockReason], [PHASE_LABELS.working[0], true, '等待授权'])
   // AC-03：模型按「模型 · 来源」显示，来源来自派发快照（fallback → 备选）。
   assert.deepEqual([card.actor.role, card.actor.modelText, card.actor.status], ['reviewer', 'prov/m-review · 备选', '已提交结果'])

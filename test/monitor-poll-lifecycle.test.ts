@@ -1410,13 +1410,30 @@ test('#274 当前执行卡：真实 engine→status RPC→bundle 渲染（活动
   } finally { terminal.cleanup() }
 })
 
-test('#275 执行记录表：真实 engine→status RPC→bundle 渲染列/行与多轮下钻', async () => {
+test('#275 #284 执行记录表：真实 engine→status RPC→bundle 渲染列/行与多轮下钻，四处展示统一首次进入', async () => {
   const w = createWorld()
   try {
     w.engine.managerRoute = async () => ({ provider: 'mgr', model: 'm-manager' })
     await w.startRun('ws-a', 'records')
     const ui = w.mount({ cwd: 'ws-a' })
     await settle()
+
+    // #284：同一工作单的进入次数在卡、画布和完整列表一致，不拿 Run 全局 visit 当次数。
+    const assertFirstEntry = (nodeId: string, terminal = false) => {
+      const card = ui.find((el: any) => el.props?.['aria-label'] === (terminal ? '结束位置' : '当前节点'))
+      assert.ok(card, '真实当前/结束位置卡必须存在')
+      assert.match(textOf(card), new RegExp(`${terminal ? '结束位置' : '当前节点'}：${nodeId}`))
+      assert.doesNotMatch(textOf(card), /第\s*\d+\s*次/, '首次进入卡不显示第二次及以上次数')
+      const canvas = ui.find((el: any) => typeof el.type === 'function' && el.props.readOnly === true && el.props.decorations)
+      assert.ok(canvas?.props.decorations[nodeId], '当前/结束节点的画布状态必须存在')
+      assert.equal(canvas.props.decorations[nodeId].redo, false, '首次进入画布不启用 redo')
+      assert.doesNotMatch(canvas.props.decorations[nodeId].detail, /第\s*\d+\s*次/, '画布详情不把全局 visit 当重做次数')
+      const nodes = ui.find((el: any) => el.props?.className === 'wf-monitor-nodes')
+      assert.ok(nodes, '完整节点列表必须存在')
+      assert.match(textOf(nodes), new RegExp(nodeId))
+      assert.doesNotMatch(textOf(nodes), /第\s*\d+\s*次/, '线性流程完整列表中各节点均为首次进入')
+    }
+    assertFirstEntry('plan')
 
     // 活跃当前节点由上方当前执行卡承载，主表不重复占一行。
     let text = ui.text()
@@ -1449,12 +1466,15 @@ test('#275 执行记录表：真实 engine→status RPC→bundle 渲染列/行�
     w.tick(2000)
     await settle()
     assert.doesNotMatch(ui.text(), /执行记录（/, '当前轮仍在当前卡，不提前占主表一行')
+    assertFirstEntry('plan') // REJECT 自动重派只加内部轮次，不加节点进入次数。
     await claimRound({ sessionId: 'manager', turnUserMessageIds: new Set() }, 'plan v2')
     await acceptRound()
     w.tick(2000)
     await settle()
     text = ui.text()
     assert.match(text, /执行记录（1 次进入）/, '一次进入 = 一行（多轮不新增主行）')
+    assertFirstEntry('review') // review 的全局 visit=2，但该节点仍是首次进入。
+    assert.doesNotMatch(textOf(ui.find((el: any) => el.props?.className === 'wf-record-table')), /第\s*\d+\s*次进入/, '历史 plan 行不会因 REJECT 的两轮而变成第二次进入')
     for (const column of ['节点名称', '所属流程', '运行情况', '进入时间', '提交结果时间', '提交判定时间', 'Actor 模型', 'Judge 模型']) {
       assert.match(text, new RegExp(column), `表头列：${column}`)
     }
@@ -1482,6 +1502,7 @@ test('#275 执行记录表：真实 engine→status RPC→bundle 渲染列/行�
     assert.equal(ui.find((el: any) => el.props?.className === 'wf-record-toggle')?.props?.['aria-expanded'], 'true', '轮询保留所选记录的展开状态')
     assert.match(ui.text(), /第 2 轮：提交「succeeded」/)
     assert.match(textOf(ui.find((el: any) => el.props?.className === 'wf-monitor-current')), /当前节点：review/, '历史详情展开不替代真实当前执行')
+    assertFirstEntry('review') // 历史展开与轮询不改变真实当前卡的进入序号。
 
     // review 通过 → Run 终态：末次记录保留，当前卡不再冒充当前执行。
     const reviewDispatch = (await w.store.get('ws-a'))!.execution.dispatch!
@@ -1497,8 +1518,48 @@ test('#275 执行记录表：真实 engine→status RPC→bundle 渲染列/行�
     await settle()
     text = ui.text()
     assert.match(text, /执行记录（2 次进入）/, '终态后两次进入都保留在表中')
+    assertFirstEntry('review', true)
+    assert.doesNotMatch(textOf(ui.find((el: any) => el.props?.className === 'wf-record-table')), /第\s*\d+\s*次进入/, '终态记录中 plan/review 各自仍为首次进入')
     assert.match(text, /review/)
     assert.doesNotMatch(text, /第 2 次进入/, '线性流第 2 个节点 visit=2 但首次进入：不显示为第 2 次进入')
+  } finally { w.cleanup() }
+})
+
+test('#284 真正回边新建工作单后四处显示第二次，历史首条仍为首次', async () => {
+  const w = createWorld()
+  try {
+    const definition = structuredClone(config)
+    definition.workflow.nodes.review!.results!.done = structuredClone(definition.workflow.nodes.review!.results!.succeeded!)
+    definition.workflow.nodes.review!.results!.succeeded!.target = { node: 'plan' }
+    await w.startRun('ws-a', 'revisit', definition)
+    // 真实 plan→review→plan；两次提交/ACCEPT 各产生一个新工作单，而非 REJECT 内部轮次。
+    for (const handoff of ['plan ok', 'review again']) {
+      let row = (await w.store.get('ws-a'))!
+      const actor = { sessionId: row.execution.dispatch!.sessionId!, turnUserMessageIds: new Set([row.execution.dispatch!.messageId!]) }
+      assert.equal((await w.engine.handleClaim('ws-a', { result: 'succeeded', handoff }, actor)).ok, true)
+      await w.engine.handleTurnEnded('ws-a', actor)
+      row = (await w.store.get('ws-a'))!
+      const judge = { sessionId: row.execution.judge!.sessionId!, turnUserMessageIds: new Set([row.execution.judge!.messageId!]) }
+      assert.equal((await w.engine.handleJudgeClaim('ws-a', row.execution.nodeToken, 'ACCEPT', 'ok', judge)).ok, true)
+      await w.engine.handleTurnEnded('ws-a', judge)
+    }
+    const ui = w.mount({ cwd: 'ws-a' })
+    await settle()
+    const card = ui.find((el: any) => el.props?.className === 'wf-monitor-current')
+    assert.match(textOf(card), /当前节点：plan/)
+    assert.match(textOf(card), /第 2 次/, '回边后的当前卡显示节点第二次，而非全局第三次')
+    const canvas = ui.find((el: any) => typeof el.type === 'function' && el.props.readOnly === true && el.props.decorations)
+    assert.equal(canvas?.props.decorations.plan.redo, true, '真正重访启用 redo')
+    assert.match(canvas.props.decorations.plan.detail, /第 2 次执行/)
+    const nodes = ui.find((el: any) => el.props?.className === 'wf-monitor-nodes')
+    const planEntries = collect(nodes, el => el.type === 'li' && textOf(el).startsWith('test / plan'))
+    assert.equal(planEntries.length, 2, '完整列表保留新旧 plan 工作单')
+    assert.doesNotMatch(textOf(planEntries[0]), /第\s*\d+\s*次/, '历史 plan 仍为首次')
+    assert.match(textOf(planEntries[1]), /第2次/, '完整列表真实重访必须显示第二次，不能只删除次数文案')
+    const records = ui.find((el: any) => el.props?.className === 'wf-record-table')
+    assert.ok(records)
+    assert.match(textOf(records), /plan（manager）/)
+    assert.doesNotMatch(textOf(records), /第\s*\d+\s*次进入/, '历史首次 plan/review 不被当前 plan 的总次数改写')
   } finally { w.cleanup() }
 })
 
@@ -1527,5 +1588,22 @@ test('#275 执行记录表：等待子流程的父节点仍成行，主/子流�
     assert.match(text, /子流程 sub/)
     assert.match(text, /执行中/, '等待子流程的父节点不画成成功')
     assert.match(text, /不适用/, '子流程节点行没有 Actor 提交/判定与模型派发：相关列不适用（R1 F-01）')
+
+    // #284：手选主流程只改变画布，真实当前卡仍为首次进入的子流程 s1（全局 visit=3）。
+    const current = () => ui.find((el: any) => el.props?.className === 'wf-monitor-current')
+    const currentText = textOf(current())
+    const executionId = current()?.props['data-execution-id']
+    assert.match(currentText, /当前节点：s1/)
+    assert.doesNotMatch(currentText, /第\s*\d+\s*次/, '子流程首次进入不误显第三次')
+    tabOf(ui, '主流程').props.onClick({})
+    await settle()
+    assert.equal(tabOf(ui, '主流程').props['aria-selected'], true)
+    assert.ok(returnEntry(ui), '手选非当前流程后可回到当前节点')
+    assert.equal(textOf(current()), currentText, '手选流程不改变当前卡的节点、次数、阶段及模型')
+    assert.equal(current()?.props['data-execution-id'], executionId, '手选流程不替换真实当前工作单')
+    returnEntry(ui).props.onClick({})
+    await settle()
+    assert.equal(tabOf(ui, '子流程 sub').props['aria-selected'], true)
+    assert.equal(textOf(current()), currentText, '恢复跟随后当前卡仍是同一次进入')
   } finally { w.cleanup() }
 })

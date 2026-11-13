@@ -687,7 +687,7 @@ export function WorkflowMonitorTab({ fetchStatus, configRpc, loadModels, visible
           : null,
         node.targetText !== null ? h('span', { className: 'wf-monitor-muted' }, node.targetText) : null,
         h('span', { className: `wf-node-phase ${node.phaseClass}` }, node.phaseLabel),
-        node.visit > 1 ? h('span', { className: 'wf-monitor-muted' }, `第${node.visit}次`) : null,
+        node.entryOrdinal > 1 ? h('span', { className: 'wf-monitor-muted' }, `第${node.entryOrdinal}次`) : null,
         node.blocked ? h('span', { className: 'wf-node-block' }, `BLOCK：${node.blockReason}`) : null,
       )))),
   )
