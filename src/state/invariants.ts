@@ -4,7 +4,7 @@ import { safetyDiagnosticSchema } from '../engine/safety.ts'
 import { z } from 'zod'
 import { workflowConfigSchema } from '../catalog/schema.ts'
 import { computeDefinitionHash } from '../catalog/validate.ts'
-import { LIMITS, ID_PATTERN, ROLE_ROUTE_STAGES, declaredResults, roleKeysWithJudge, type CallFrame, type NodeDef, type NodeExecution, type RunState } from '../types.ts'
+import { LIMITS, ID_PATTERN, ROLE_ROUTE_STAGES, declaredResults, nodeChecker, roleKeysWithJudge, type CallFrame, type NodeDef, type NodeExecution, type RunState } from '../types.ts'
 
 const text = z.string().min(1)
 const revision = z.number().int().nonnegative()
@@ -56,10 +56,17 @@ const executionSchema = z.object({
   judge: judge.optional(), previousJudge: judge.optional(),
   // Issue #200：Judge 有界自动重试 1 次的消费标记（旧行无该键 = 未重试）。
   judgeAutoRetried: z.boolean().optional(),
-  judgment: z.object({
-    result: z.enum(['ACCEPT', 'REJECT', 'NEED_CONTEXT']), reason: z.string().trim().min(1).max(LIMITS.reasonMax),
-    claimId: text, judgeDispatchId: text, judgeSessionId: text, inputVersion: revision,
-  }).strict().optional(),
+  judgment: z.union([
+    z.object({
+      source: z.literal('judge').optional(),
+      result: z.enum(['ACCEPT', 'REJECT', 'NEED_CONTEXT']), reason: z.string().trim().min(1).max(LIMITS.reasonMax),
+      claimId: text, judgeDispatchId: text, judgeSessionId: text, inputVersion: revision,
+    }).strict(),
+    z.object({
+      source: z.literal('auto.accept'), result: z.literal('ACCEPT'), reason: z.string().trim().min(1).max(LIMITS.reasonMax),
+      claimId: text, inputVersion: revision,
+    }).strict(),
+  ]).optional(),
   resolution: z.object({
     target: z.enum(['actor', 'judge', 'child']), context: z.string().trim().min(LIMITS.resolutionMin).max(LIMITS.resolutionMax).optional(),
     decision: z.string().trim().min(1).max(LIMITS.reasonMax).optional(), judgeMode: z.enum(['followup', 'fresh']).optional(),
@@ -121,6 +128,10 @@ export function checkExecutionInvariants(run: RunState, execution: NodeExecution
     if (execution.phase === 'working' && (!execution.child || execution.child.result)) problems.push('working Child caller requires one pending Child')
     if (execution.phase === 'exited' && !execution.child?.result) problems.push('exited Child caller requires a returned Child result')
   }
+  if (node?.execution.type === 'actor-task' && nodeChecker(node)?.checkerId === 'auto.accept'
+    && (execution.judge || execution.previousJudge || execution.judgeAutoRetried !== undefined
+      || (execution.judgment && execution.judgment.source !== 'auto.accept')
+      || execution.resolution?.judgeMode || execution.resolution?.judgeSessionId)) problems.push('auto.accept cannot carry Judge materials')
   if ((execution.phase === 'exited') !== (execution.exitedAt !== undefined)) problems.push('exited phase/time mismatch')
   // v3: 终局裁决名（节点结果名或流程返回名）随工作单材料保留，供 status/通知/trace 解释。
   if (execution.returned !== undefined) {
@@ -147,7 +158,14 @@ export function checkExecutionInvariants(run: RunState, execution: NodeExecution
     if (currentJudgment && execution.judgment.result === 'REJECT') problems.push('REJECT cannot be a current judgment')
     if (execution.judgment.result === 'ACCEPT' && !currentJudgment) problems.push('ACCEPT must be the current conclusion')
     if (!currentJudgment && execution.judgment.result === 'REJECT' && execution.judgment.claimId !== execution.previousClaim?.id) problems.push('historical REJECT must target previous claim')
-    if (currentJudgment && (execution.judgment.judgeDispatchId !== execution.judge?.id
+    if (execution.judgment.source !== 'auto.accept' && node?.execution.type === 'actor-task' && nodeChecker(node)?.checkerId === 'auto.accept') problems.push('Judge judgment requires a Judge Checker')
+    if (execution.judgment.source === 'auto.accept') {
+      if (node?.execution.type !== 'actor-task' || nodeChecker(node)?.checkerId !== 'auto.accept'
+        || !currentJudgment || !execution.dispatch?.settled || execution.judge || execution.previousJudge
+        || execution.claim?.dispatchId !== execution.dispatch.id
+        || !['settling', 'exited'].includes(execution.phase)) problems.push('auto.accept requires frozen Checker, current claim/input and safely settled Actor without Judge')
+    }
+    if (execution.judgment.source !== 'auto.accept' && currentJudgment && (execution.judgment.judgeDispatchId !== execution.judge?.id
       || execution.judgment.judgeSessionId !== execution.judge?.sessionId)) problems.push('judgment dispatch/session mismatch')
     if (!currentJudgment) {
       if (execution.judgment.inputVersion >= execution.inputVersion) problems.push('historical judgment must have an older input version')
@@ -160,7 +178,7 @@ export function checkExecutionInvariants(run: RunState, execution: NodeExecution
   if (execution.resolution && !execution.resolution.context && !execution.resolution.decision) problems.push('resolution requires context or decision')
   if (execution.resolution?.inputVersion !== undefined && execution.resolution.inputVersion !== execution.inputVersion) problems.push('resolution input version mismatch')
   if (execution.resolution?.target === 'judge' && !execution.claim) problems.push('judge resolution requires claim')
-  if (execution.resolution?.target === 'judge' && !currentJudgment && !execution.resolution.judgeMode) problems.push('judge resolution requires a recovery mode')
+  if (execution.resolution?.target === 'judge' && node?.execution.type === 'actor-task' && nodeChecker(node)?.checkerId !== 'auto.accept' && !currentJudgment && !execution.resolution.judgeMode) problems.push('judge resolution requires a recovery mode')
   if (execution.resolution?.target === 'judge' && currentJudgment && (execution.resolution.judgeMode || execution.resolution.judgeSessionId)) problems.push('current judgment cannot retain Judge recovery mode')
   if (execution.resolution?.target !== 'judge' && (execution.resolution?.judgeMode || execution.resolution?.judgeSessionId)) problems.push('Judge recovery metadata requires judge target')
   // #198：跳过标记只属于实际跳过的 actor 恢复（judge/child 忽略参数，不留痕）。

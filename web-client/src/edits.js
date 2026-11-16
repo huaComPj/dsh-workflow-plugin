@@ -425,7 +425,7 @@ export function setJudgeDenyEdit(state, deny) {
  * ------------------------------------------------------------------ */
 
 /** 当前支持的 checker（与服务端 BUILTIN_CHECKER_IDS 同源；对等测试钉住）。 */
-export const SUPPORTED_CHECKER_IDS = ['judge.claim-correct']
+export const SUPPORTED_CHECKER_IDS = ['judge.claim-correct', 'auto.accept']
 
 /** 新建文件名 → workflowId（工作流 ID 来自文件名）。 */
 export function parseNewFilenameEdit(yamlName) {

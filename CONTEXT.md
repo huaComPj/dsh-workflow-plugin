@@ -131,7 +131,7 @@ _Avoid_: 用“当前模型”混称 Run 模型配置、待生效配置与已实
 
 故障资格与安全收口仍沿用 #235/#236；#287 替代 #237/#243 的 C→冻结 A→B 与“未实派人工路由”旧链语义。现行运行行为见[用户手册](docs/user-guide.md)，旧设计授权取舍保留在 [ADR-0004](docs/adr/0004-role-model-fallback-authorization.md)。
 
-## 已确认的 Judge 免审术语（尚未实施）
+## Judge 免审术语（#297 已实现）
 
 **Judge Skip（Judge 免审）**：Actor 任务节点在原本轮到 Judge 处理时，由免审 Checker 自动给出 ACCEPT 的裁决方式，对该节点所有结果统一生效。它只免除独立业务核验，不改变 Actor 的交付责任、技术门禁或结果路由。
 

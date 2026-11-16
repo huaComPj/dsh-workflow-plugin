@@ -248,7 +248,11 @@ function actorStatusOf(node) {
   return node.dispatch.settled === true ? { text: '待提交', active: true } : { text: '执行中', active: true }
 }
 
-function judgeStatusOf(node) {
+function judgeStatusOf(node, def) {
+  if (node.judgment?.source === 'auto.accept') return { text: 'ACCEPT（免审自动接受）', active: false }
+  if (def?.checkerId === 'auto.accept') return node.claim == null
+    ? { text: '免审（不使用 Judge）', active: false }
+    : { text: node.dispatch?.settled === true ? '等待自动接受' : '等待 Actor 收口', active: true }
   if (node.claim === undefined || node.claim === null) return { text: '未派发', active: false }
   if (node.judge === undefined || node.judge === null) {
     return node.dispatch?.settled === false ? { text: '等待 Actor 收口', active: true } : { text: '待派发', active: true }
@@ -314,7 +318,7 @@ export function currentExecutionView(run, ctx = {}) {
     judge: actorTask
       ? {
         modelText: node.judge === undefined || node.judge === null ? null : dispatchModelText(node.judge),
-        status: settle(judgeStatusOf(node)),
+        status: settle(judgeStatusOf(node, def)),
       }
       : null,
   }
@@ -382,13 +386,13 @@ export function monitorRecordsView(run, ctx = {}) {
         claimId: round.claimId,
         result: round.result,
         resultText: `提交「${round.result}」`,
-        statusText: judgment === null ? RECORD_JUDGE_PENDING : `判定${judgmentLabelOf(judgment.result)}`,
+        statusText: judgment?.source === 'auto.accept' ? 'ACCEPT（免审自动接受）' : judgment === null ? RECORD_JUDGE_PENDING : `判定${judgmentLabelOf(judgment.result)}`,
         judgmentResult: judgment?.result ?? null,
         submittedAt: typeof round.submittedAt === 'string' ? round.submittedAt : null,
         submittedAtText: timeText(round.submittedAt),
         judgedAtText: judgment === null ? null : timeText(judgment.at),
         actorModelText: roundModelText(round.actor),
-        judgeModelText: judgment === null ? RECORD_JUDGE_PENDING : roundModelText(judgment.judge),
+        judgeModelText: judgment?.source === 'auto.accept' ? RECORD_NOT_APPLICABLE : judgment === null ? RECORD_JUDGE_PENDING : roundModelText(judgment.judge),
       }
     })
     const pending = history.pending ?? null
@@ -410,10 +414,10 @@ export function monitorRecordsView(run, ctx = {}) {
       actorModelText: roundModelText(pending),
     }
     // 无事件回放（旧记录）时只用工作单上仍保留的当前事实做定性，时间/历史模型显式「未记录」。
-    // 判定结果挂在 judge facts 上（#274 合同），工作单顶层没有 node.judgment。
+    // 真实判定取 Judge facts；免审取独立系统判定事实。
     const claimed = node.claim !== undefined && node.claim !== null
     const judge = node.judge ?? null
-    const judgeResult = judge?.judgment ?? null
+    const judgeResult = node.judgment?.result ?? judge?.judgment ?? null
     const judged = judgeResult !== null && judgeResult !== undefined
     const outcomeText = blocked
       ? '阻塞'
@@ -426,8 +430,8 @@ export function monitorRecordsView(run, ctx = {}) {
               ? (pending !== null && pending.dispatched !== true
                 ? RECORD_SCHEDULED
                 : node.dispatch === undefined || node.dispatch === null ? phaseLabel : RECORD_PENDING)
-              : judged ? `判定${judgmentLabelOf(judgeResult)}` : '待判定'
-            : last.judgmentResult === null ? '待判定' : `判定${judgmentLabelOf(last.judgmentResult)}`
+              : node.judgment?.source === 'auto.accept' ? 'ACCEPT（免审自动接受）' : judged ? `判定${judgmentLabelOf(judgeResult)}` : '待判定'
+            : last.statusText
     return {
       key: node.executionId ?? `${node.workflowId}/${node.nodeId}#${ordinal}`,
       executionId: node.executionId ?? null,

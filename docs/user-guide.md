@@ -7,9 +7,9 @@
 
 **dsh-agent-team-workflow（DSH 团队工作流插件）**：在 DSH（deepseek harness）中运行可配置的**串行团队工作流**（`agent-workflow/v3`）：
 一个 **Manager**（你当前会话）按工作单（work order）逐节点推进，每个节点把任务
-派发给一个 **Role Actor**（子会话，默认节点级复用，可配置为跨节点复用），完成后由独立的
+派发给一个 **Role Actor**（子会话，默认节点级复用，可配置为跨节点复用），完成后默认由独立的
 **Judge**（只读）核验 claim（ACCEPT / REJECT / NEED_CONTEXT），通过才进入下一
-节点；全部节点完成即 Run 结束。每个节点声明有限的**命名结果**（各有自己的验收条件
+节点；显式选择 `auto.accept` 的 Actor 节点在安全收口后免审自动接受（见 §3.6），不代表独立核验通过。全部节点完成即 Run 结束。每个节点声明有限的**命名结果**（各有自己的验收条件
 和静态目标），流程声明**返回集合**——结果是业务结论，不是 completed/failed 二分。
 
 插件 id `dsh-agent-team-workflow` 已冻结（#207 发布前决策：改 id 会导致老用户升级断裂），包名（`package.json`）、profile 补丁（`cordis.patch.yml`）与文档标题均与该 id 对齐。
@@ -242,6 +242,22 @@ judgeRole:
 路由与档位校验复用宿主本地模型目录；保存成功不是跨 provider 健康/兼容性认证。
 真实 provider 的 thinking/signature、工具 ID、schema、多模态和上下文限制仍须按目标
 组合验证，不能把受控适配器测试解释为所有 provider 都能无损互换。
+
+### 3.6 免审 Checker `auto.accept`（#297，开发分支已实现，尚未发行）
+
+Actor 节点可在检查器下拉选择「免审（自动 ACCEPT）」；默认仍为 `judge.claim-correct`，默认模板和必填 `judgeRole` 不变。也可配置：
+
+```yaml
+checker:
+  checkerId: auto.accept
+  config: { criteria: "仍须由 Actor 满足的共同条件" } # config 可省略或为空
+```
+
+切换 Checker 不删除共同 criteria；各结果的 criteria／Target 仍必填。未知 ID／配置键、空白或超长 criteria 仍拒绝。Manager 任务、普通 Role、子流程内部及终局 Actor 均可使用，对该节点所有结果统一生效；Program／Child 包装不增加此配置。
+
+免审只放弃独立业务核验，不跳过 Actor 身份、合法结果、handoff、精确派发及安全收口门。Actor 照常 `node_claim`，未提交、等待收口、非法或已 BLOCK 时不会自动接受。系统以当前 claim／输入版本记录 `ACCEPT（免审自动接受）`，按所选结果的冻结 Target 原子推进，保留 handoff、Child 映射和 Root 业务返回。监控显示免审来源，Judge 模型为「不适用」；没有 Judge 会话／派发，不能据缺少 Judge 认定接受。
+
+`node_resume target=auto|actor` 沿用原选择，`target=judge` 表示通过原恢复安全门后继续冻结 Checker，仍自动接受而非强派模型；免审节点 `judge_respawn` 明确拒绝。选择随新 Run 冻结，修改 catalog 不改变活动 Run。仅保证新版本新建 Run，不新增旧状态适配或清库授权。详见 [ADR-0007](adr/0007-auto-accept-checker.md)。
 
 ## 4. 提交协议单源化：旧 catalog 迁移指引
 

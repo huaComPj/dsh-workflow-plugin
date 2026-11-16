@@ -6,6 +6,8 @@
 - 替代：旧 PRD `docs/prd/20260907-node-execution-simplification/requirements.md` / [Issue #6](https://github.com/hua0424/dsh-workflow-plugin/issues/6)。旧 Issue 关闭不代表其方案已实现。
 - 本轮授权：创建分支、设计与规格落盘、发布新规格 Issue、关闭旧 Issue。没有操作真实 Run、部署或修改外部业务资源的授权。
 
+> #297 已实现例外：Actor 节点可显式选择冻结的 `auto.accept`，在原 checking／有效 claim／精确 Actor 安全收口门后写入系统来源 ACCEPT，并复用原子 Target 交接；不创建 Judge。默认 Judge、身份绑定及 Program／Child 规则不变。配置、恢复及新 Run 兼容边界见 [ADR-0007](../adr/0007-auto-accept-checker.md)。以下 T1–T9 条目保留其原实施背景。
+
 ## Problem Statement
 
 用户需要固定 Workflow Graph 下的串行团队协作：任务信息逐节点交接，持久 Role Actor 继承自己的历史上下文，每次 Actor 提交由独立 Judge 判断。

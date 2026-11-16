@@ -144,7 +144,7 @@ export function makeWorkflowTools(host: ToolHost): ToolDefinition[] {
 
     defineTool({
       name: 'node_claim',
-      description: '提交当前 Node 的工作结果声明（candidate result）。由 Checker 独立确认 ACCEPT/REJECT。无需任何 token——绑定由派发 lease 自动完成。这必须是当前 Turn 的最后一个动作。',
+      description: '提交当前 Node 的工作结果声明（candidate result）。按节点冻结 Checker 处理：Judge 独立核验，auto.accept 在安全收口后免审自动接受。无需任何 token——绑定由派发 lease 自动完成。这必须是当前 Turn 的最后一个动作。',
       parameters: {
         result: { type: 'string', required: true, description: '本节点已声明的结果名之一（互斥出口：一次只提交一个）。运行时以当前冻结节点的结果枚举为准，非法结果被拒绝且不消费资格。' },
         handoff: { type: 'string', required: true, description: '唯一结果与交接说明（trim 后 1..8000 字符，终局也必填）：实际完成内容、产物位置与核验依据、剩余问题和后续约束。Judge、Manager、后继读取同一文本；不接受旧 outcome/summary/handoffContext。' },

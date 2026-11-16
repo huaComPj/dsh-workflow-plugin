@@ -24,7 +24,7 @@ export class CatalogValidationError extends Error {
 }
 
 /** Builtin checker ids known to this plugin version (design §3). */
-export const BUILTIN_CHECKER_IDS = new Set(['judge.claim-correct'])
+export const BUILTIN_CHECKER_IDS = new Set(['judge.claim-correct', 'auto.accept'])
 
 /** 统一 Target 的目标种类（判定与路由共用同一解释，不各自解析字符串）。 */
 export function targetName(target: Target): string {
@@ -304,7 +304,7 @@ function checkPersonaProtocol(label: string, persona: string, warnings: string[]
 }
 
 /** 每个 builtin checker 允许的 `config` 键白名单（`z.record` 不拒绝未知键，故在此显式拒绝）。 */
-const CHECKER_CONFIG_KEYS: Record<string, readonly string[]> = { 'judge.claim-correct': ['criteria'] }
+const CHECKER_CONFIG_KEYS: Record<string, readonly string[]> = { 'judge.claim-correct': ['criteria'], 'auto.accept': ['criteria'] }
 
 function validateChecker(label: string, checker: CheckerRef, problems: string[]): void {
   if (!BUILTIN_CHECKER_IDS.has(checker.checkerId)) {
@@ -321,7 +321,7 @@ function validateChecker(label: string, checker: CheckerRef, problems: string[])
       problems.push(`${label} checker config has unknown key "${key}"; ${checker.checkerId} accepts ${allowed.length > 0 ? allowed.join(', ') : 'no keys'}`)
     }
   }
-  if (checker.checkerId === 'judge.claim-correct') {
+  if (BUILTIN_CHECKER_IDS.has(checker.checkerId)) {
     const criteria = checker.config['criteria']
     // v3: 共同条件可省略（省略 = 没有共同条件）；提供时非空且有界。
     if (criteria === undefined) {

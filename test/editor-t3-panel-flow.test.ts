@@ -16,7 +16,8 @@ import {
   newDraftSession, parseNewFilename, renameFlowReturn, renameNode,
   setActorFields, validateDraft,
 } from '../src/editor/draft.ts'
-import { BUILTIN_CHECKER_IDS } from '../src/catalog/validate.ts'
+import { BUILTIN_CHECKER_IDS, validateAndNormalize } from '../src/catalog/validate.ts'
+import { previewDraft } from '../src/editor/draft.ts'
 
 const MINI_CONFIG = `
 schemaVersion: agent-workflow/v3
@@ -96,6 +97,31 @@ test('T3-panel: 新建文件名与最小起点（checker 名单对等）', () =>
   const conflict = checkNewFilename(['mini.yaml', 'fresh.yaml'], 'fresh.yaml')
   assert.equal(conflict.ok, false)
   assert.match(conflict.ok ? '' : conflict.reason, /已存在/)
+})
+
+test('#297 auto.accept 编辑器切换保留条件并往返配置，未知配置仍拒绝', () => {
+  assert.deepEqual(clientCheckers, ['judge.claim-correct', 'auto.accept'])
+  const session = serverSession()
+  let panel = freshPanel()
+  assert.equal(setActorFields(session, undefined, 'a', { commonCriteria: ' Keep criteria. ' }).ok, true)
+  panel = mustOk(setActorFieldsEdit(panel, null, 'a', { commonCriteria: ' Keep criteria. ' }))
+  for (const checkerId of ['auto.accept', 'judge.claim-correct', 'auto.accept']) {
+    assert.equal(setActorFields(session, undefined, 'a', { checkerId }).ok, true)
+    panel = mustOk(setActorFieldsEdit(panel, null, 'a', { checkerId }))
+    assert.deepEqual(panel.draft, session.draft.config)
+    assert.deepEqual(panel.draft.workflow.nodes.a.checker.config, { criteria: 'Keep criteria.' })
+  }
+  const preview = previewDraft(session)
+  assert.deepEqual(preview.problems, [])
+  const loaded = loadDraft('mini', preview.yaml)
+  assert.equal(loaded.ok, true)
+  if (!loaded.ok) throw new Error('reload failed')
+  assert.deepEqual(loaded.session.draft.config, session.draft.config)
+  for (const bad of [{ checkerId: 'auto.unknown', config: {} }, { checkerId: 'auto.accept', config: { extra: true } }, { checkerId: 'auto.accept', config: { criteria: ' ' } }]) {
+    const config = structuredClone(session.draft.config)
+    config.workflow.nodes.a.checker = bad
+    assert.throws(() => validateAndNormalize(config, { workflowId: 'mini' }))
+  }
 })
 
 test('T3-panel: Actor 节点增改删改名与布局', () => {

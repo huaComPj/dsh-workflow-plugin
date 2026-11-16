@@ -12,7 +12,7 @@
 1. Run 启动时校验并保存完整 Definition Snapshot；当前 Run 不随 YAML 修改而变化。
 2. 一个 canonical workspace 最多一个未结束 Root Run，BLOCK 仍占用此资格。Root/Child 共用该 Run 的 Role mappings；Child 不另占 workspace。
 3. 任一时刻只有当前实际工作位置获得推进权。Parent 调用等待 Child 时不能自行推进。
-4. Actor Task 的 claim 必须经独立只读 Judge；ACCEPT 才沿**该 claim 所选结果**声明的静态 Target 原子推进（v3 命名结果；判定与选路分离，Judge 不改选结果）。
+4. Actor Task 的 claim 默认经独立只读 Judge；显式冻结为 `auto.accept` 时，只在有效 claim 的精确 Actor 派发通过原安全收口后由系统免审 ACCEPT，不创建 Judge 身份（[ADR-0007](../adr/0007-auto-accept-checker.md)）。ACCEPT 才沿**该 claim 所选结果**声明的静态 Target 原子推进（v3 命名结果；判定与选路分离，Judge 不改选结果）。
 5. Builtin Program 用其确定性 PASS/FAIL 结果确认（同样走统一 Target）；Child 返回是父调用 `onReturn` 映射的依据，不额外要求 LLM Judge。
 6. BLOCK 是可恢复暂停，不是业务出口；REJECT 是当前工作返工，留在同一 execution 重提。
 7. Role Actor 在整个 Root/Child Run 内复用 continuable Session，承担下一 Node Execution 前执行 Node 边界 compact。工作单独立不等于 Session 独立。

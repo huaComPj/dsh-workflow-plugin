@@ -209,6 +209,93 @@ function harness(config: import('../src/types.ts').WorkflowConfig = CONFIG) {
   }
 }
 
+test('auto.accept waits for exact Actor settlement, advances once, and keeps the next Judge real', async () => {
+  const config = configWithWorker()
+  config.workflow.nodes.plan!.checker.checkerId = 'auto.accept'
+  const h = harness(config)
+  try {
+    await h.start()
+    const actor = (await h.row()).execution
+    const caller = h.caller(actor.dispatch!)
+    assert.equal((await h.engine.handleClaim('ws', { result: 'succeeded', handoff: 'auto handoff' }, caller)).ok, true)
+    await h.engine.drive('ws')
+    assert.equal((await h.row()).execution.judgment, undefined)
+    assert.equal(h.judges.length, 0)
+    await h.engine.handleTurnEnded('ws', { sessionId: 'manager', turnUserMessageIds: new Set(['wrong-turn']) })
+    assert.equal((await h.row()).execution.nodeId, 'plan')
+    await h.engine.handleTurnEnded('ws', caller)
+    const next = (await h.row()).execution
+    assert.equal(next.nodeId, 'work')
+    assert.equal(next.phase, 'working')
+    assert.equal(next.input, 'auto handoff')
+    const accepted = (await h.store.execution('ws', actor.executionId))!
+    assert.equal(accepted.judgment?.source, 'auto.accept')
+    assert.equal(accepted.judgment?.result, 'ACCEPT')
+    assert.equal(accepted.judge, undefined)
+    assert.equal(h.judges.length, 0)
+    const history = await h.store.events('ws', actor.executionId)
+    assert.equal(history.filter(event => event.type === 'judgment').length, 1)
+    assert.equal(history.some(event => event.type === 'judge-arranged'), false)
+    assert.equal((await h.engine.handleClaim('ws', { result: 'succeeded', handoff: 'duplicate' }, caller)).ok, false)
+    await h.engine.handleTurnEnded('ws', caller)
+    assert.equal((await h.row()).execution.executionId, next.executionId)
+    await h.engine.handleClaim('ws', { result: 'succeeded', handoff: 'checked handoff' }, h.caller(next.dispatch!))
+    await h.engine.handleTurnEnded('ws', h.caller(next.dispatch!))
+    assert.equal(h.judges.length, 1)
+    assert.ok((await h.row()).execution.judge?.messageId)
+  } finally { h.close() }
+})
+
+test('auto.accept preserves failed Child result through safe judge-target resume and Root return', async () => {
+  const config: import('../src/types.ts').WorkflowConfig = structuredClone(CONFIG)
+  config.workflow.returns = ['cancelled']
+  config.workflow.nodes.plan!.checker.checkerId = 'auto.accept'
+  config.workflow.nodes.plan!.results.succeeded!.target = { node: 'call' }
+  config.workflow.nodes.call = { execution: { type: 'child-workflow', workflowId: 'child' }, onReturn: { out: { node: 'finish' } } }
+  config.workflow.nodes.finish = {
+    execution: { type: 'actor-task', role: 'manager', instruction: 'Finish' }, checker: { checkerId: 'auto.accept', config: {} },
+    results: { cancelled: { criteria: 'Cancellation documented', target: { return: 'cancelled' } } },
+  }
+  config.childWorkflows = { child: { startNode: 'work', returns: ['out'], nodes: { work: {
+    execution: { type: 'actor-task', role: 'worker', instruction: 'Work' }, checker: { checkerId: 'auto.accept', config: {} },
+    results: { failed: { criteria: 'Failure documented', target: { return: 'out' } } },
+  } } } }
+  const h = harness(config)
+  try {
+    await h.start()
+    const manager = h.caller((await h.row()).execution.dispatch!)
+    await h.engine.handleClaim('ws', { result: 'succeeded', handoff: 'plan' }, manager)
+    await h.engine.handleTurnEnded('ws', manager)
+    const child = (await h.row()).execution
+    const worker = h.caller(child.dispatch!)
+    await h.engine.handleClaim('ws', { result: 'failed', handoff: 'failed but original handoff' }, worker)
+    h.setSafe(false)
+    await h.engine.handleTurnEnded('ws', worker)
+    const blocked = await h.row()
+    assert.equal(blocked.run.status, 'blocked')
+    assert.equal(blocked.execution.judgment, undefined)
+    assert.equal((await h.engine.handleRespawnJudge('ws', blocked.execution.nodeToken, '', 'manager')).ok, false)
+    h.engine.actorActivity = async () => 'idle' // 可观测活动 + 不安全探针仍拒绝；冷会话接管沿用旧规则。
+    assert.equal((await h.engine.handleResume('ws', blocked.execution.nodeToken, 'still unsafe', 'manager', 'judge')).ok, false)
+    h.setSafe(true)
+    assert.equal((await h.engine.handleResume('ws', blocked.execution.nodeToken, 'confirmed safe', 'manager', 'judge')).ok, true)
+    const finish = (await h.row()).execution
+    assert.equal(finish.nodeId, 'finish')
+    assert.equal(finish.input, 'failed but original handoff')
+    const accepted = (await h.store.execution('ws', child.executionId))!
+    assert.equal(accepted.claim?.result, 'failed')
+    assert.equal(accepted.judgment?.source, 'auto.accept')
+    assert.equal(accepted.judge, undefined)
+    assert.equal(accepted.resolution?.judgeMode, undefined)
+    const finalActor = h.caller(finish.dispatch!)
+    await h.engine.handleClaim('ws', { result: 'cancelled', handoff: 'cancelled original' }, finalActor)
+    await h.engine.handleTurnEnded('ws', finalActor)
+    assert.equal((await h.row()).run.status, 'completed')
+    assert.equal((await h.row()).run.businessReturn?.name, 'cancelled')
+    assert.equal(h.judges.length, 0)
+  } finally { h.close() }
+})
+
 // 已确认 seam：真实 Runtime + 临时 SQLite + 受控 Host；每次只携带真实派发 ID。
 test('start persists root input before dispatch; claim waits for its Actor tail', async () => {
   const home = mkdtempSync(join(tmpdir(), 'workflow-t3-'))

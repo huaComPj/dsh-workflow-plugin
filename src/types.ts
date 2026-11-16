@@ -522,13 +522,10 @@ export interface ExecutionJudge extends ExecutionDispatch {
   model?: DelegationRoute
 }
 
-/** 最新 Judge 判定/反馈；保留 claim/Judge/input 关联，只有 ACCEPT 可交接。 */
-export interface ExecutionJudgment extends JudgeResult {
-  claimId: string
-  judgeDispatchId: string
-  judgeSessionId: string
-  inputVersion: number
-}
+/** 真实 Judge 保持完整身份绑定；系统免审只绑定当前 claim/input，不虚构派发。 */
+export type ExecutionJudgment =
+  | (JudgeResult & { source?: 'judge'; claimId: string; judgeDispatchId: string; judgeSessionId: string; inputVersion: number })
+  | { source: 'auto.accept'; result: 'ACCEPT'; reason: string; claimId: string; inputVersion: number; judgeDispatchId?: never; judgeSessionId?: never }
 
 export type ResumeTarget = 'auto' | 'actor' | 'judge'
 

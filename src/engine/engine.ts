@@ -456,11 +456,7 @@ export class WorkflowEngine {
       if (e.predecessorId) {
         const predecessor = await this.state.execution(ws, e.predecessorId)
         if (!predecessor) return
-        const predecessorNode = this.nodeAt(run, { workflowId: predecessor.workflowId, nodeId: predecessor.nodeId, nodeToken: predecessor.nodeToken, executionId: predecessor.executionId })
-        const settled = predecessorNode?.execution.type === 'actor-task'
-          ? predecessor.judge?.settled === true
-          : predecessor.phase === 'exited' && predecessor.successorId === e.executionId
-        if (!settled) return
+        if (!await this.transferSettled(ws, run, predecessor, e.executionId)) return
       }
       const node = this.nodeAt(run, topFrame(run))!
       if (node.execution.type === 'builtin-program') {
@@ -586,7 +582,17 @@ export class WorkflowEngine {
       return
     }
     if (e.phase !== 'checking' || !e.claim || !e.dispatch?.settled || e.judge?.messageId) return
-    // checking 不等于Judge已经运行：只有精确 Actor 收口入口能置settled。
+    // checking 不等于Judge已经运行：只有精确 Actor 收口入口或既有 Manager 恢复安全接管能置 settled。
+    if (nodeChecker(this.nodeAt(run, topFrame(run))!)?.checkerId === 'auto.accept') {
+      if (e.judge || alignedJudgment(e)) return
+      e.judgment = { source: 'auto.accept', result: 'ACCEPT', reason: '免审自动接受；未进行独立业务核验', claimId: e.claim.id, inputVersion: e.inputVersion }
+      delete e.previousClaim
+      delete e.previousJudge
+      await this.advanceKnownResult(ws, row, 'result', e.claim.result, e.claim.handoff, 'judgment')
+      this.trace(run, 'AUTO_ACCEPT', { workflow: e.workflowId, node: e.nodeId, claim: e.claim.id })
+      await this.drive(ws)
+      return
+    }
     let committedVersion = version
     try {
       const cwd = await this.cwdResolver(run)
@@ -923,10 +929,30 @@ export class WorkflowEngine {
     return `\n\n[直接前驱结果]\n前驱节点 ${predecessor.nodeId} 已确认结果：${predecessor.returned.name}（kind: ${predecessor.returned.kind}）`
   }
   /**
-   * 直接前驱的待收口 Judge（转交的门）。Actor 前驱就是它自己的 Judge；Child caller 自身
-   * 没有 Judge，转交的门在子流程终局工作单上——两层及以上连续返回时沿
-   * `child.result.terminalExecutionId` 逐层下探到真正有 Judge 的那张工作单。
+   * 转交的门：沿 Child 来源链验证真实 Judge 收口，或冻结 auto.accept 的当前系统结论。
+   * 缺少 Judge 本身不构成放行事实；来源链每层都必须已退出且指向本后继。
    */
+  private async transferSettled(ws: string, run: RunState, predecessor: NodeExecution, successorId: string): Promise<boolean> {
+    const seen = new Set<string>()
+    let current: NodeExecution | undefined = predecessor
+    while (current && !seen.has(current.executionId)) {
+      seen.add(current.executionId)
+      if (current.phase !== 'exited' || current.successorId !== successorId) return false
+      const node = this.nodeAt(run, { workflowId: current.workflowId, nodeId: current.nodeId, nodeToken: current.nodeToken, executionId: current.executionId })
+      if (node?.execution.type === 'actor-task') {
+        if (!alignedJudgment(current) || current.judgment?.result !== 'ACCEPT') return false
+        return nodeChecker(node)?.checkerId === 'auto.accept'
+          ? current.judgment.source === 'auto.accept' && current.dispatch?.settled === true
+            && current.claim?.dispatchId === current.dispatch.id && !current.judge
+          : current.judgment.source !== 'auto.accept' && current.judge?.settled === true
+            && current.judgment.judgeDispatchId === current.judge.id && current.judgment.judgeSessionId === current.judge.sessionId
+      }
+      if (node?.execution.type === 'builtin-program') return true
+      const terminalId: string | undefined = current.child?.result?.terminalExecutionId
+      current = terminalId === undefined ? undefined : await this.state.execution(ws, terminalId)
+    }
+    return false
+  }
   private async transferJudge(ws: string, predecessor: NodeExecution): Promise<{ owner: NodeExecution; judge: ExecutionJudge } | undefined> {
     const seen = new Set<string>()
     let current: NodeExecution | undefined = predecessor
@@ -1394,6 +1420,7 @@ export class WorkflowEngine {
       ? e.phase === 'checking' && e.claim && e.dispatch?.settled && e.judgment?.result !== 'ACCEPT' ? 'judge' : 'actor'
       : target
     const role = node.execution.role
+    const autoAccept = nodeChecker(node)?.checkerId === 'auto.accept'
     let replaceRole = false
     if (role !== 'manager' && run.roleActors[role] && (resolvedTarget === 'actor' || !e.dispatch?.settled)) {
       const sessionId = run.roleActors[role]
@@ -1509,9 +1536,9 @@ export class WorkflowEngine {
     e.resolution = {
       target: resolvedTarget, context, inputVersion: e.inputVersion,
       ...(skippedCompact ? { skipCompact: true as const } : {}),
-      ...(resolvedTarget === 'judge' ? { judgeMode: judgeMode!, ...(judgeSessionId ? { judgeSessionId } : {}) } : {}),
+      ...(resolvedTarget === 'judge' && !autoAccept ? { judgeMode: judgeMode!, ...(judgeSessionId ? { judgeSessionId } : {}) } : {}),
     }
-    if (resolvedTarget === 'judge') {
+    if (resolvedTarget === 'judge' && !autoAccept) {
       e.judge = {
         id: newNodeToken(), sessionId: judgeSessionId ?? newNodeToken(), claimId: e.claim!.id,
         inputVersion: e.inputVersion, settled: false, ...this.judgeRouteFacts(run),
@@ -1525,7 +1552,7 @@ export class WorkflowEngine {
     run.status = 'running'
     run.blockReason = null
     await this.state.put(ws, run, version, [
-      change(e, 'manager-context', 'resumed', ...(resolvedTarget === 'judge' ? ['judge-arranged' as const] : [])),
+      change(e, 'manager-context', 'resumed', ...(resolvedTarget === 'judge' && !autoAccept ? ['judge-arranged' as const] : [])),
       ...(recoveredPredecessor ? [change(recoveredPredecessor)] : []),
     ])
     if (oldJudgeSessionId) await this.subagents.retireJudge(run, oldJudgeSessionId).catch(() => {})
@@ -1542,6 +1569,7 @@ export class WorkflowEngine {
     if (!row || !['running', 'blocked'].includes(row.run.status) || row.execution.nodeToken !== token) return rejected('judge_respawn requires the current Node/token')
     const { run, execution: e, version } = row
     if (caller !== run.managerSessionId) return rejected('judge_respawn is Manager-only')
+    if (nodeChecker(this.nodeAt(run, topFrame(run))!)?.checkerId === 'auto.accept') return rejected('auto.accept 不使用 Judge；judge_respawn 不适用，请按既有规则 node_resume')
     if (this.nodeAt(run, topFrame(run))?.execution.type !== 'actor-task' || e.phase !== 'checking' || !e.claim
       || !e.dispatch?.settled || e.judgment?.result === 'ACCEPT') return rejected('judge_respawn requires an effective settled claim without a business conclusion')
     const oldJudge = e.judge

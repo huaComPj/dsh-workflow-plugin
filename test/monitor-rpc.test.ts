@@ -84,6 +84,27 @@ async function judgeReject(h: ReturnType<typeof harness>, caller: ClaimCaller, r
   await h.engine.handleTurnEnded('ws', caller)
 }
 
+test('#297 auto.accept 监控区分系统接受且不显示虚构 Judge 模型', async () => {
+  const h = harness()
+  try {
+    const automatic = structuredClone(config)
+    automatic.workflow.nodes.plan.checker.checkerId = 'auto.accept'
+    await h.engine.startRun('ws', h.engine.buildInitialRun('manager', 'test', automatic, 'hash'), undefined, 'auto')
+    const actor = (await h.store.get('ws'))!.execution.dispatch!
+    await claim(h, { sessionId: actor.sessionId!, turnUserMessageIds: new Set([actor.messageId!]) }, 'succeeded', 'preserved handoff')
+    const payload = await handlerOf(h)('status', { cwd: 'ws' })
+    assert.equal(payload.ok, true)
+    const run = payload.value.run!
+    const node = run.nodes[0]
+    assert.deepEqual(node.judgment, { source: 'auto.accept', result: 'ACCEPT' })
+    assert.equal(node.judge, undefined)
+    assert.equal(node.history!.rounds[0].judgment!.source, 'auto.accept')
+    const record = monitorRecordsView(run)[0]
+    assert.equal(record.drilldown.rounds[0].statusText, 'ACCEPT（免审自动接受）')
+    assert.equal(record.drilldown.rounds[0].judgeModelText, '不适用')
+  } finally { h.cleanup() }
+})
+
 // #263：empty 只表示「当前 cwd 无 Run」，不是全库无 Run（其他 workspace 仍可能有活跃 Run）。
 test('#254 status：当前 cwd 零 Run → empty 模式（含空活跃清单）', async () => {
   const h = harness()

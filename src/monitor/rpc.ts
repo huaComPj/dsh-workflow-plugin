@@ -31,6 +31,7 @@ export interface MonitorNodeDef {
   id: string
   kind: 'actor-task' | 'builtin-program' | 'child-workflow'
   role?: string
+  checkerId?: string
   programId?: string
   childWorkflowId?: string
   model?: MonitorModel
@@ -80,7 +81,7 @@ export interface MonitorRound {
   /** 本轮提交时面向的 Actor 派发事实（模型/来源；旧记录缺 = 未记录）。 */
   actor?: MonitorDispatchFacts
   /** 本轮判定（按 claimId 配对，不跨轮配时间；未判定则缺）。 */
-  judgment?: { result: JudgeResult['result']; at: string; judge?: MonitorDispatchFacts }
+  judgment?: { source?: 'judge' | 'auto.accept'; result: JudgeResult['result']; at: string; judge?: MonitorDispatchFacts }
 }
 
 /** #275 一个工作单（一次进入）的 Actor/Judge 轮次事实。 */
@@ -115,6 +116,8 @@ export interface MonitorNodeExecution {
   claim?: { id: string; result: string; handoff: string }
   /** #274 本工作单的 Judge 派发事实。 */
   judge?: MonitorJudgeFacts
+  /** 系统免审判定事实；不制造 Judge 派发或模型。 */
+  judgment?: { source: 'auto.accept'; result: 'ACCEPT' }
   /** #275 多轮提交/判定事实（旧记录无事件回放时缺 = 未记录）。 */
   history?: MonitorHistory
 }
@@ -238,9 +241,12 @@ function historyOf(execution: NodeExecution, events: readonly NodeExecutionEvent
       // 判定必须落在同 claimId 的那一轮：找不到就不硬塞给当前轮。
       if (round !== undefined) {
         const entry: NonNullable<MonitorRound['judgment']> = { result: judgment.result, at: event.at }
-        const judge = judges.get(judgment.judgeDispatchId)
-          ?? (snapshot.judge === undefined ? undefined : dispatchFactsOf(snapshot.judge))
-        if (judge !== undefined) entry.judge = judge
+        if (judgment.source === 'auto.accept') entry.source = 'auto.accept'
+        else {
+          const judge = judges.get(judgment.judgeDispatchId)
+            ?? (snapshot.judge === undefined ? undefined : dispatchFactsOf(snapshot.judge))
+          if (judge !== undefined) entry.judge = judge
+        }
         round.judgment = entry
       }
     } else if (event.type === 'model-changed') {
@@ -275,6 +281,7 @@ function flowOf(workflowId: string, def: RunState['definitionSnapshot']['workflo
       const projection: MonitorNodeDef = { id, kind: node.execution.type }
       if (isActorTaskNode(node)) {
         projection.role = node.execution.role
+        projection.checkerId = node.checker.checkerId
         projection.model = modelOf(run, node.execution.role)
       } else if (node.execution.type === 'builtin-program') {
         projection.programId = node.execution.programId
@@ -360,6 +367,8 @@ export function projectRunStatus(row: StateRow | undefined, executions: readonly
           ...(execution.previousDispatch !== undefined ? { previousDispatch: dispatchFactsOf(execution.previousDispatch) } : {}),
           ...(execution.claim !== undefined ? { claim: { id: execution.claim.id, result: execution.claim.result, handoff: previewHandoff(execution.claim.handoff) } } : {}),
           ...(execution.judge !== undefined ? { judge: judgeFactsOf(execution.judge, execution.judgment) } : {}),
+          ...(execution.judgment?.source === 'auto.accept' && execution.judgment.claimId === execution.claim?.id && execution.judgment.inputVersion === execution.inputVersion
+            ? { judgment: { source: 'auto.accept' as const, result: 'ACCEPT' as const } } : {}),
           // #275：多轮提交/判定下钻（事件回放；旧记录无事件 = 缺，不补当前配置）。
           ...(history !== undefined ? { history } : {}),
         }
