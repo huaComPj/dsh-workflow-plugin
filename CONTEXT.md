@@ -131,6 +131,16 @@ _Avoid_: 用“当前模型”混称 Run 模型配置、待生效配置与已实
 
 故障资格与安全收口仍沿用 #235/#236；#287 替代 #237/#243 的 C→冻结 A→B 与“未实派人工路由”旧链语义。现行运行行为见[用户手册](docs/user-guide.md)，旧设计授权取舍保留在 [ADR-0004](docs/adr/0004-role-model-fallback-authorization.md)。
 
+## 已确认的 Judge 免审术语（尚未实施）
+
+**Judge Skip（Judge 免审）**：Actor 任务节点在原本轮到 Judge 处理时，由免审 Checker 自动给出 ACCEPT 的裁决方式，对该节点所有结果统一生效。它只免除独立业务核验，不改变 Actor 的交付责任、技术门禁或结果路由。
+
+**Auto-Accept Checker（免审 Checker）**：由节点显式选用、在检查阶段固定返回 ACCEPT 的内置检查器，不创建 Judge 会话。其结论是「免审自动接受」，而不是已经独立核验的事实证明。
+
+_Avoid_: 把免审称为「跳过节点」或「关闭所有检查」；把自动 ACCEPT 等同于已经独立核验。
+
+配置、适用范围及恢复取舍见 [ADR-0007](docs/adr/0007-auto-accept-checker.md)。
+
 ## Judge Role / Judge Agent
 
 Judge 是独立只读检查者，不补做 Actor 工作，不改写 claim outcome。首次判断和 respawn 创建 continuable Judge；NEED_CONTEXT 补充可复用同一 Session，但每次都先登记新的 Judge dispatch，再以 Host queue 开新真实 Turn，并在真实 message ID 返回后才允许该 Turn 提交。T6 将恢复决定持久化为 `followup|fresh`：historical NEED_CONTEXT 或重启后未判定且 available/unknown 的当前 Judge 可在同 Session 预安排新 dispatch 并 followup；只有 missing 或明确 respawn 才 fresh，旧 Turn/inputVersion 均失权。
