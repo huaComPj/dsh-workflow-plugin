@@ -105,6 +105,7 @@ function harness(config: import('../src/types.ts').WorkflowConfig = CONFIG) {
   const puts: Array<{ roleActors: Record<string, string>; events: string[] }> = []
   const roleRequests: Array<{ sessionId: string; model: import('../src/types.ts').DelegationRoute | undefined }> = []
   let writeGate: { event: 'actor-arranged' | 'judge-arranged' | 'model-changed'; gate: Promise<void>; entered: () => void } | undefined
+  let failAutoAcceptWrite = false
   let roleQueueGate: { gate: Promise<void>; entered: () => void } | undefined
   let judgeQueueGate: { gate: Promise<void>; entered: () => void } | undefined
   let roleDrainGate: { gate: Promise<void>; entered: () => void } | undefined
@@ -149,6 +150,10 @@ function harness(config: import('../src/types.ts').WorkflowConfig = CONFIG) {
   const stateHost = makeStateHost(store)
   const put = stateHost.put
   stateHost.put = async (ws, run, expectedVersion, changes) => {
+    if (failAutoAcceptWrite && changes.some(change => change.events.includes('judgment') && change.execution.judgment?.source === 'auto.accept')) {
+      failAutoAcceptWrite = false
+      throw new Error('auto.accept judgment write failed once')
+    }
     const waiting = writeGate
     if (waiting && changes.some(change => change.events.includes(waiting.event))) {
       writeGate = undefined
@@ -185,6 +190,7 @@ function harness(config: import('../src/types.ts').WorkflowConfig = CONFIG) {
   const caller = (dispatch: { sessionId?: string; messageId?: string }) => ({ sessionId: dispatch.sessionId!, turnUserMessageIds: new Set([dispatch.messageId!]) })
   return {
     home, store, engine, messages, judges, followups, drains, roleDrains, compacts, lifecycle, puts, caller, roleRequests,
+    failNextAutoAcceptWrite() { failAutoAcceptWrite = true },
     setWriteGate(event: 'actor-arranged' | 'judge-arranged' | 'model-changed', gate: Promise<void>, entered: () => void) { writeGate = { event, gate, entered } },
     setRoleQueueGate(gate: Promise<void>, entered: () => void) { roleQueueGate = { gate, entered } },
     setJudgeQueueGate(gate: Promise<void>, entered: () => void) { judgeQueueGate = { gate, entered } },
@@ -243,6 +249,43 @@ test('auto.accept waits for exact Actor settlement, advances once, and keeps the
     await h.engine.handleTurnEnded('ws', h.caller(next.dispatch!))
     assert.equal(h.judges.length, 1)
     assert.ok((await h.row()).execution.judge?.messageId)
+  } finally { h.close() }
+})
+
+test('auto.accept judgment write failure BLOCKs safely and judge-target resume accepts once', async () => {
+  const config = configWithWorker()
+  config.workflow.nodes.plan!.checker.checkerId = 'auto.accept'
+  const h = harness(config)
+  try {
+    await h.start()
+    const actor = (await h.row()).execution
+    const caller = h.caller(actor.dispatch!)
+    await h.engine.handleClaim('ws', { result: 'succeeded', handoff: 'retained after write fault' }, caller)
+    h.failNextAutoAcceptWrite()
+    await assert.doesNotReject(h.engine.handleTurnEnded('ws', caller))
+    const blocked = await h.row()
+    assert.equal(blocked.run.status, 'blocked')
+    assert.equal(blocked.execution.executionId, actor.executionId)
+    assert.equal(blocked.execution.phase, 'checking')
+    assert.equal(blocked.execution.dispatch?.settled, true)
+    assert.match(blocked.execution.blockReason!, /auto.accept judgment write failed once/)
+    assert.equal(blocked.execution.judgment, undefined)
+    assert.equal(blocked.execution.successorId, undefined)
+    assert.equal(blocked.execution.judge, undefined)
+    assert.equal(h.judges.length, 0)
+    assert.equal((await h.engine.handleResume('ws', blocked.execution.nodeToken, 'retry persisted claim', 'manager', 'judge')).ok, true)
+    const next = (await h.row()).execution
+    assert.equal(next.nodeId, 'work')
+    assert.equal(next.input, 'retained after write fault')
+    const accepted = (await h.store.execution('ws', actor.executionId))!
+    assert.equal(accepted.judgment?.source, 'auto.accept')
+    assert.equal(accepted.judge, undefined)
+    const history = await h.store.events('ws', actor.executionId)
+    assert.equal(history.filter(event => event.type === 'judgment').length, 1)
+    assert.equal(history.some(event => event.type === 'judge-arranged'), false)
+    await h.engine.handleTurnEnded('ws', caller)
+    assert.equal((await h.row()).execution.executionId, next.executionId)
+    assert.equal(h.judges.length, 0)
   } finally { h.close() }
 })
 

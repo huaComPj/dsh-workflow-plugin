@@ -583,18 +583,18 @@ export class WorkflowEngine {
     }
     if (e.phase !== 'checking' || !e.claim || !e.dispatch?.settled || e.judge?.messageId) return
     // checking 不等于Judge已经运行：只有精确 Actor 收口入口或既有 Manager 恢复安全接管能置 settled。
-    if (nodeChecker(this.nodeAt(run, topFrame(run))!)?.checkerId === 'auto.accept') {
-      if (e.judge || alignedJudgment(e)) return
-      e.judgment = { source: 'auto.accept', result: 'ACCEPT', reason: '免审自动接受；未进行独立业务核验', claimId: e.claim.id, inputVersion: e.inputVersion }
-      delete e.previousClaim
-      delete e.previousJudge
-      await this.advanceKnownResult(ws, row, 'result', e.claim.result, e.claim.handoff, 'judgment')
-      this.trace(run, 'AUTO_ACCEPT', { workflow: e.workflowId, node: e.nodeId, claim: e.claim.id })
-      await this.drive(ws)
-      return
-    }
     let committedVersion = version
     try {
+      if (nodeChecker(this.nodeAt(run, topFrame(run))!)?.checkerId === 'auto.accept') {
+        if (e.judge || alignedJudgment(e)) return
+        e.judgment = { source: 'auto.accept', result: 'ACCEPT', reason: '免审自动接受；未进行独立业务核验', claimId: e.claim.id, inputVersion: e.inputVersion }
+        delete e.previousClaim
+        delete e.previousJudge
+        await this.advanceKnownResult(ws, row, 'result', e.claim.result, e.claim.handoff, 'judgment')
+        this.trace(run, 'AUTO_ACCEPT', { workflow: e.workflowId, node: e.nodeId, claim: e.claim.id })
+        await this.drive(ws)
+        return
+      }
       const cwd = await this.cwdResolver(run)
       if (!await this.stillCurrent(ws, e, version)) return
       // #98：`continuationSessionId` 是纯同步派生，与上一次 freshness 读（355 行）之间没有 await，
