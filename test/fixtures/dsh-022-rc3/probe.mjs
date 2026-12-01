@@ -1,11 +1,9 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
-import { mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises'
+import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, sep } from 'node:path'
-import { fileURLToPath } from 'node:url'
-
-const log = (probe, fields) => console.log(JSON.stringify({ probe, ...fields }))
+import { join } from 'node:path'
+import { loadExactHost, log, mountHost } from './host.mjs'
 const deadline = setTimeout(() => {
   // 不能把悬挂或环境故障记为已证实的宿主缺口。
   console.error('INCONCLUSIVE: probe or teardown exceeded 30 seconds')
@@ -13,30 +11,10 @@ const deadline = setTimeout(() => {
 }, 30_000)
 
 async function probe(root) {
-  process.env.DSH_HOME = join(root, 'home')
-  const workspace = join(root, 'workspace')
-  await mkdir(workspace)
-
-  const { dependencies } = JSON.parse(await readFile(new URL('package.json', import.meta.url), 'utf8'))
-  const packagesDir = join(await realpath(fileURLToPath(new URL('.', import.meta.url))), 'node_modules')
-  const modules = Object.fromEntries(await Promise.all(Object.entries(dependencies).map(async ([id, expected]) => {
-    const pkg = new URL(`node_modules/${id}/`, import.meta.url)
-    const packageDir = await realpath(pkg)
-    assert.equal(packageDir, join(packagesDir, id), `${id} must not be linked outside the fixture`)
-    const { version } = JSON.parse(await readFile(new URL('package.json', pkg), 'utf8'))
-    assert.equal(version, expected, id)
-    const entry = await realpath(fileURLToPath(import.meta.resolve(id)))
-    const inside = relative(packageDir, entry)
-    assert.ok(inside && inside !== '..' && !inside.startsWith(`..${sep}`) && !isAbsolute(inside), id)
-    return [id, await import(id)]
-  })))
-  log('versions', { node: process.version, packages: dependencies })
-
+  const { modules, workspace } = await loadExactHost(root)
   const { Context } = modules['@deepseek-ai/cordis']
-  const { mountAgentLoopTestDependencies } = modules['@deepseek-ai/dsh-agent-loop-testkit']
   const { LlmAdapter, ReasoningEffortId } = modules['@deepseek-ai/dsh-llm']
   const { SessionId } = modules['@deepseek-ai/dsh-session']
-  const hostModule = name => modules[`@deepseek-ai/dsh-${name}`]
   const fresh = 'probe-fresh'
   const sibling = 'probe-sibling'
   const ctx = new Context()
@@ -71,19 +49,7 @@ async function probe(root) {
   }
 
   try {
-    await mountAgentLoopTestDependencies(ctx, { workingDirectory: true })
-    await ctx.plugin(modules['@deepseek-ai/cordis-plugin-loader'].default)
-    ctx.loader.builtins.include = modules['@deepseek-ai/cordis-plugin-include'].default
-    await ctx.plugin(hostModule('agent-preset-registry').default, { default: 'manager' })
-    for (const [id, tool] of [['manager', 'manager_only'], ['role', 'role_only']]) {
-      await ctx.agentPresets.register({ id, plugins: [{ name: new URL('preset-tool.mjs', import.meta.url).href, config: { tool } }] })
-    }
-    await ctx.plugin(hostModule('session-persistence-jsonl'), { root: join(root, 'sessions') })
-    await ctx.plugin(hostModule('session-query-sqlite').default, { path: ':memory:', openAt: 'never' })
-    await ctx.plugin(hostModule('agent-loop').default, { agents: [] })
-    await ctx.plugin(hostModule('jobs-local').default, {})
-    await ctx.plugin(hostModule('subagent').default)
-    await ctx.plugin(hostModule('subagent-spawn-in-process'), { providerName: 'spawn' })
+    await mountHost(ctx, root, modules, [['manager', 'manager_only'], ['role', 'role_only']])
     ctx.llm.registerAdapter(['probe'], new ScriptedAdapter())
     ctx.on('subagent/start', info => { starts.set(info.id, info); log('activation-start', info) })
     ctx.on('subagent/end', info => { ends.set(info.id, info); log('activation-end', info) })

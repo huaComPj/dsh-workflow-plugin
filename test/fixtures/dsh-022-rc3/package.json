@@ -2,7 +2,9 @@
   "name": "dsh-022-rc3-admission-probe",
   "private": true,
   "type": "module",
-  "engines": { "node": ">=24.9.0" },
+  "engines": {
+    "node": ">=24.9.0"
+  },
   "dependencies": {
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/cordis-plugin-include": "1.1.0",
@@ -17,6 +19,7 @@
     "@deepseek-ai/dsh-session-query-sqlite": "0.2.2-rc.3",
     "@deepseek-ai/dsh-subagent": "0.2.2-rc.3",
     "@deepseek-ai/dsh-subagent-spawn-in-process": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-tool-subagent": "0.2.2-rc.3",
     "@deepseek-ai/schemastery": "3.19.0"
   }
 }
