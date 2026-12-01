@@ -17,18 +17,28 @@ node owned-probe.mjs
 | 退出码 | `gate.result` | 判据 |
 |---|---|---|
 | `0` | `PASS` | 两个精确目标 Host 进程及下列检查均通过。 |
-| `1` | `FAIL` | Host 对照启动后，至少一项检查的断言与观察不符；定位具体断言，不能单凭退出码归因给上游。 |
-| `2` | `INCONCLUSIVE`（或 stderr 同名诊断） | 未能启动/完成验证（例如包不符、意外异常、子进程超时）。不能作为 PASS。 |
+| `1` | `FAIL` | Host 服务挂载且真实对照 Agent 创建后，子进程报告断言失败专用 IPC 标记及退出 `1`。定位具体断言，不能单凭退出码归因给上游。 |
+| `2` | `INCONCLUSIVE`（或 stderr 同名诊断） | 启动或进程异常、无对应 IPC 标记的退出、被终止或超时，均不视为 Host 断言失败或通过。 |
 
 ### 验证证据
 
 - `versions`：两个 PID 分别输出实际从夹具加载的包。Windows / Node `v24.16.0` / npm `11.13.0`；`@deepseek-ai/dsh-*` `0.2.2-rc.3`，Cordis `4.1.0`、loader/include `1.1.0`、schemastery `3.19.0`。对应 [官方源码 tag](https://github.com/deepseek-ai/deepseek-harness/tree/38a6a5c965aa99ab525161efb7cc5cf1fe62fced)，不是本地重建或在用的 DSH 安装。
-- `dispatch`：真实 Host `agent/inbox/spliced` 与 `user/message` 同 ID、可信 `workflow-dispatch` 来源，且只出现一次；对应真实 Turn、`request/header` 和实际模型步骤。首派 Turn 1 在途时只记录下一路由，旧 Turn 的两个步骤都用 `probe-a/first/high`；宿主每步读当前路由，故仅在旧 Turn 安全结束后 `select`，Turn 2 开始用 `probe-b/warm/low`。Turn 2 持有期间提交的两条按 FIFO 落到 Turn 3、4。Role 及并列对照的请求可见 Role preset 标记与原生助手工具，不含 Manager 标记。`generation` 是同一 PID 中按公开 `agent/created` 事件记录的精确实例序号，不是 Host 原生 `runId`。
+- `dispatch`：按真实 Host `agent/inbox/spliced` 的 `inserted` 逐项计数，业务 ID 必须只出现一次，匹配项必须有可信 `workflow-dispatch` 来源且投递到 `next-turn`。同 ID 的 `user/message` 也必须只消费一次；对应真实 Turn、`request/header` 和实际模型步骤。首派 Turn 1 在途时只记录下一路由，旧 Turn 的两个步骤都用 `probe-a/first/high`；宿主每步读当前路由，故仅在旧 Turn 安全结束后 `select`，Turn 2 开始用 `probe-b/warm/low`。Turn 2 持有期间提交的两条按 FIFO 落到 Turn 3、4。Role 及并列对照的请求可见 Role preset 标记与原生助手工具，不含 Manager 标记。`generation` 是同一 PID 中按公开 `agent/created` 事件记录的精确实例序号，不是 Host 原生 `runId`。
 - `helper-in-flight`：真实工具建立原生助手，`runId`、`rootOf` 与成员父归属指向 Role 而非 Manager；Role 自己的 Turn 已空闲，但所属助手运行时树级等待未完成；并列 Role 释放不误伤助手。助手结束后才退驻。`retired`：同一 Session 再 resume 得到另一实例；旧 disposer 和陈旧句柄的取消请求不影响后来代正在执行的真实 Turn，其后正常完成。
-- `cold-after-restart`：新进程初始无 Role 实例，公开 `agents.resume` 重开同一 Session；原有业务消息及助手工具调用/结果保留在日志，并都进入首条冷模型请求，路由为 `probe-a/cold/high`。先在冷 `setup` 卡住期间用定时器触发超时，再放行 setup；原始 resume 拒绝，未发布迟到实例或收件。最终释放冷代不影响并列 Role。`cancel`：已取消的输入不入队；精确取消只中止本 Role 的真实 Turn，并列 Role 正常完成。
+- `cold-after-restart`：新进程经公开 `agents.resume` 重开同一 Session，逐项比较退驻前的完整有序业务日志和首个冷模型请求中的 user/assistant/tool 内容与 ID，包含首轮 preset tool、原生助手交换和各轮助手回复。排除 Host 注入的 `runtime-context` 与非消息事件；首个冷请求路由为 `probe-a/cold/high`。
+- 同一 `resume → followup` 带着唯一待派发消息卡在真实 `setup`，定时器使它超时；宿主持有写租约时，重叠 resume 必须报 `SessionAlreadyOwnedError`。回滚后立即让后来代续投并开始真实 Turn，此时才放行旧 `setup`；旧回调不得 commit 或发布实例，超时输入不得进入实际收件、消费或模型请求。后来代和并列 Role 均正常完成，精确释放冷代不影响并列 Role。`cancel`：已取消的输入不入队；精确取消只中止本 Role 的真实 Turn。
 - `receipt-unknown`：只在探针观察端注入看不到回执的情况，不改 Host。已提交的真实 `followup` 不重投，释放前一 Turn 后从 Host 日志对账，仅受理、消费一次。这里验证的是行为空间，不是完整生产适配器、故障重启幂等策略或 Web/真实模型验收；Judge、PTC、Web 验收仍归 #300。
 
-成功末行：`{"probe":"gate","result":"PASS","path":"plugin-owned-role","host":"0.2.2-rc.3"}`。
+成功的 `gate` 行含 `result=PASS`、`path=plugin-owned-role`、`host=0.2.2-rc.3`；另带子进程退出和 IPC 诊断。
+
+分类对照（每条应分别按注释的退出码结束）：
+
+```powershell
+node owned-probe.mjs host-assertion  # 1/FAIL：对照 Agent 真实创建后、首派前注入断言失败
+node owned-probe.mjs startup-crash   # 2/INCONCLUSIVE：子进程未捕获异常，原始 exit 1
+node owned-probe.mjs no-evidence     # 2/INCONCLUSIVE：子进程 exit 0，但无完成证据
+node owned-probe.mjs timeout         # 2/INCONCLUSIVE：监督端超时终止子进程
+```
 
 ## 历史负例：Manager 原生子代理路径
 

@@ -15,16 +15,21 @@ const gate = () => Promise.withResolvers()
 const textOf = message => message.content.find(block => block.type === 'text')?.text
 const workflowEvents = agent => agent.session.snapshotEvents().filter(e =>
   e.type === 'user/message' && e.data.source.kind === source.kind && e.data.source.plugin === source.plugin)
-const delegateExchange = agent => agent.session.snapshotEvents().filter(e =>
-  (e.type === 'assistant/message' && e.data.message.content.some(block => block.id === 'owned-helper-call'))
-  || (e.type === 'tool/result' && e.data.message.toolCallId === 'owned-helper-call'))
+const isBusinessMessage = message => message.role === 'assistant' || message.role === 'tool'
+  || (message.role === 'user' && message.source.kind !== 'runtime-context')
+const businessHistory = agent => agent.session.deriveMessages().filter(isBusinessMessage)
+const businessEvents = agent => agent.session.snapshotEvents().filter(e =>
+  e.type === 'assistant/message' || e.type === 'tool/result'
+  || (e.type === 'user/message' && e.data.source.kind !== 'runtime-context'))
+const inboxInsertions = events => events.flatMap(event => event.type === 'agent/inbox/spliced'
+  ? event.data.inserted.map(item => ({ event, item })) : [])
 const route = (provider, model, reasoningEffort) => ({ provider, model, reasoningEffort })
 const firstRoute = route('probe-a', 'first', 'high')
 const warmRoute = route('probe-b', 'warm', 'low')
 const coldRoute = route('probe-a', 'cold', 'high')
 let hostReady = false
 
-async function exercise(root, phase) {
+async function exercise(root, phase, control) {
   const { modules, workspace } = await loadExactHost(root, { withDelegateTool: true })
   const { Context } = modules['@deepseek-ai/cordis']
   const { createUserMessage, LlmAdapter } = modules['@deepseek-ai/dsh-llm']
@@ -53,7 +58,7 @@ async function exercise(root, phase) {
       const step = sessionEvents.findLast(e => e.type === 'step/start').data
       const header = sessionEvents.findLast(e => e.type === 'request/header')
       const request = { sessionId, ...step, headerSeq: header.seq, prompt, route: route(provider, model, reasoningEffort),
-        tools: tools?.map(t => t.name) ?? [], ids: messages.map(m => m.id) }
+        tools: tools?.map(t => t.name) ?? [], ids: messages.map(m => m.id), business: messages.filter(isBusinessMessage) }
       requests.push(request)
       if (holds.has(prompt)) {
         const [started, release] = holds.get(prompt)
@@ -99,31 +104,53 @@ async function exercise(root, phase) {
   }
   // 回执来自宿主实际追加的事件，不使用预生成 ID 或 followup 返回值当回执。
   function dispatch(handle, text, signal, observe = readReceipt) {
-    const message = makeMessage(text)
+    return submit(handle, makeMessage(text), signal, observe)
+  }
+
+  function submit(handle, message, signal, observe = readReceipt) {
     signal?.throwIfAborted()
     assert.ok(isCurrent(handle))
     handle.agent.followup(message)
     return observe(handle, message.id)
   }
 
+  function receipt(events, id) {
+    const matches = inboxInsertions(events).filter(({ item }) => item.id === id)
+    assert.equal(matches.length, 1, `Host must enqueue ${id} exactly once`)
+    const [{ event, item }] = matches
+    assert.equal(event.data.target, 'next-turn')
+    assert.deepEqual(item.source, source)
+    return { event, item }
+  }
+
   function readReceipt({ agent }, id) {
-    const e = agent.session.snapshotEvents().findLast(event => event.type === 'agent/inbox/spliced'
-      && event.data.target === 'next-turn' && event.data.inserted.some(item => item.id === id))
-    assert.ok(e, `no Host receipt for ${id}`)
-    return e.data.inserted.find(item => item.id === id).id
+    return receipt(agent.session.snapshotEvents(), id).item.id
+  }
+
+  async function resumeAndSubmit(message, options, prepare) {
+    const handle = await resume(options)
+    options?.signal?.throwIfAborted()
+    prepare?.(handle.agent)
+    return { handle, id: submit(handle, message, options?.signal) }
+  }
+
+  function assertNotDelivered(message, ...handles) {
+    const matches = item => item.id === message.id || textOf(item) === textOf(message)
+    for (const { agent } of handles) {
+      const events = agent.session.snapshotEvents()
+      assert.ok(!inboxInsertions(events).some(({ item }) => matches(item)), 'unexpected receipt')
+      assert.ok(!events.some(e => e.type === 'user/message' && matches(e.data)), 'unexpected consumption')
+    }
+    assert.ok(!requests.some(r => r.ids.includes(message.id) || r.business.some(matches)), 'unexpected model input')
   }
 
   function verify(handle, messageId, prompt, expectedRoute, outcome = { kind: 'completed' }) {
     const { agent } = handle
     const events = agent.session.snapshotEvents()
-    const enqueues = events.filter(e => e.type === 'agent/inbox/spliced' && e.data.inserted.some(m => m.id === messageId))
-    const consumed = workflowEvents(agent).filter(e => e.data.id === messageId)
-    assert.equal(enqueues.length, 1, prompt)
+    const { event: enqueued } = receipt(events, messageId)
+    const consumed = events.filter(e => e.type === 'user/message' && e.data.id === messageId)
     assert.equal(consumed.length, 1, prompt)
-    const [enqueued] = enqueues
     const [message] = consumed
-    assert.equal(enqueued.data.target, 'next-turn')
-    assert.deepEqual(enqueued.data.inserted[0].source, source)
     assert.deepEqual(message.data.source, source)
     assert.equal(textOf(message.data), prompt)
     const turnStart = events.findLast(e => e.type === 'turn/start' && e.seq < message.seq)
@@ -162,10 +189,11 @@ async function exercise(root, phase) {
     const manager = await create(`owned-manager-${phase}`, 'manager', firstRoute)
     const siblingId = `owned-neighbor-${phase}`
     const sibling = await create(siblingId, 'role', firstRoute)
+    hostReady = true
+    if (control === 'host-assertion') assert.fail('fixture classification control after real Agent creation')
     assert.equal(ctx.subagents.rootOf(sibling.agent), sibling.agent)
     const siblingMessage = dispatch(sibling, 'owned:neighbor')
     await neighbor.promise
-    hostReady = true
 
     if (phase === 'before') {
       const current = await create(roleId, 'role', firstRoute)
@@ -218,12 +246,14 @@ async function exercise(root, phase) {
       assert.deepEqual(turns, [1, 2, 3, 4])
       const originalIds = [id1, anchorId, id2, id3]
       assert.deepEqual(workflowEvents(current.agent).map(e => e.data.id), originalIds)
-      const history = delegateExchange(current.agent)
-      assert.ok(history.some(e => e.type === 'assistant/message') && history.some(e => e.type === 'tool/result'))
+      const initialHistory = businessEvents(current.agent)
+      const initialEligible = businessHistory(current.agent)
       await current.dispose()
       assert.equal(ctx.agents.get(roleId), undefined)
       const later = await resume()
       assert.notEqual(later.agent, current.agent)
+      assert.deepEqual(businessEvents(later.agent), initialHistory)
+      assert.deepEqual(businessHistory(later.agent), initialEligible)
       const laterId = dispatch(later, 'owned:later-generation')
       await laterStarted.promise
       await current.dispose()
@@ -235,9 +265,22 @@ async function exercise(root, phase) {
       const laterTurn = verify(later, laterId, 'owned:later-generation', warmRoute)
       const ids = [...originalIds, laterId]
       assert.deepEqual(workflowEvents(later.agent).map(e => e.data.id), ids)
+      // 以退驻前的有序 Session 日志和入模投影为基准，排除宿主注入的运行上下文。
+      const journalEvents = businessEvents(later.agent)
+      const modelMessages = businessHistory(later.agent)
+      assert.deepEqual(modelMessages.map(m => m.id), journalEvents.map(e =>
+        e.type === 'user/message' ? e.data.id : e.data.message.id))
+      for (const turn of [...turns, laterTurn]) {
+        assert.ok(journalEvents.some(e => e.type === 'assistant/message' && e.data.turn === turn
+          && e.data.message.content.some(b => b.type === 'text')), `Turn ${turn} must preserve its assistant reply`)
+      }
+      for (const callId of ['owned-first-call', 'owned-helper-call']) {
+        assert.ok(modelMessages.some(m => m.role === 'assistant' && m.content.some(b => b.type === 'tool-call' && b.id === callId)))
+        assert.ok(modelMessages.some(m => m.role === 'tool' && m.toolCallId === callId))
+      }
       await later.dispose()
       assert.equal(ctx.agents.get(roleId), undefined)
-      await writeFile(join(root, 'before.json'), JSON.stringify({ pid: process.pid, ids, history, turn: laterTurn }))
+      await writeFile(join(root, 'before.json'), JSON.stringify({ pid: process.pid, ids, journalEvents, modelMessages, turn: laterTurn }))
       log('retired', { sessionId: roleId, oldGeneration: generationOf(current), recoveredGeneration: generationOf(later),
         laterId, laterTurn, staleDisposeAndCancelIsolated: true })
       return
@@ -247,43 +290,56 @@ async function exercise(root, phase) {
     assert.notEqual(process.pid, before.pid)
     assert.equal(ctx.agents.get(roleId), undefined)
 
-    // 等到 setup 卡在门闩后才启动超时，超时后继续放行以检验晚到清理。
+    // 同一个冷续投操作携带待发消息；让真实 setup 跨过超时并迟到返回。
     const entered = gate(), releaseSetup = gate(), setupDone = gate()
     const timeout = new AbortController()
-    const pending = resume({ signal: timeout.signal, setup: async agentCtx => {
+    const expiredMessage = makeMessage('owned:expired-cold')
+    let expiredCommit = false
+    const pending = resumeAndSubmit(expiredMessage, { signal: timeout.signal, setup: async agentCtx => {
+      await setup('role')(agentCtx)
       entered.resolve()
-      try {
-        await releaseSetup.promise
-        await setup('role')(agentCtx)
-      } finally {
-        setupDone.resolve()
-      }
+      await releaseSetup.promise
+      setupDone.resolve()
+      return { commit: () => { expiredCommit = true } }
     } })
-    const rejected = assert.rejects(pending, { name: 'TimeoutError' })
-    await entered.promise
-    const deadline = setTimeout(() => timeout.abort(new DOMException('fixture deadline', 'TimeoutError')), 10)
+    // 先观察拒绝，避免断言抛错前出现未处理 Promise。
+    void pending.catch(() => {})
+    let current, coldId
     try {
-      await once(timeout.signal, 'abort')
+      await Promise.race([entered.promise, pending])
+      assert.equal(ctx.agents.get(roleId), undefined)
+      await assert.rejects(resume(), { name: 'SessionAlreadyOwnedError' })
+      const deadline = setTimeout(() => timeout.abort(new DOMException('fixture deadline', 'TimeoutError')), 10)
+      try {
+        await assert.rejects(pending, { name: 'TimeoutError' })
+      } finally {
+        clearTimeout(deadline)
+      }
+      assert.equal(ctx.agents.get(roleId), undefined)
+      assert.deepEqual(generations.filter(agent => agent.id === roleId), [])
+      assert.ok(isCurrent(sibling) && sibling.agent.status === 'running')
+
+      // 宿主回滚并释放写租约后即可恢复，不等旧的 setup 回调返回。
+      const recovered = await resumeAndSubmit(makeMessage('owned:cold'), undefined, agent => {
+        assert.equal(agent.id, roleId)
+        assert.equal(ctx.subagents.rootOf(agent), agent)
+        assert.deepEqual(workflowEvents(agent).map(e => e.data.id), before.ids)
+        assert.deepEqual(businessEvents(agent), before.journalEvents)
+        assert.deepEqual(businessHistory(agent), before.modelMessages)
+        agent.model.select(coldRoute)
+      })
+      current = recovered.handle
+      coldId = recovered.id
+      const coldRequest = await cold.promise
+      assert.equal(coldRequest.business.at(-1)?.id, coldId)
+      assert.deepEqual(coldRequest.business.slice(0, -1), before.modelMessages)
     } finally {
-      clearTimeout(deadline)
       releaseSetup.resolve()
     }
     await setupDone.promise
-    await rejected
-    assert.equal(ctx.agents.get(roleId), undefined)
-    assert.deepEqual(generations.filter(agent => agent.id === roleId), [])
+    assert.equal(expiredCommit, false)
+    assert.ok(isCurrent(current) && current.agent.status === 'running')
     assert.ok(isCurrent(sibling) && sibling.agent.status === 'running')
-
-    const current = await resume()
-    assert.equal(current.agent.id, roleId)
-    assert.equal(ctx.subagents.rootOf(current.agent), current.agent)
-    assert.deepEqual(workflowEvents(current.agent).map(e => e.data.id), before.ids)
-    assert.deepEqual(delegateExchange(current.agent), before.history)
-    current.agent.model.select(coldRoute)
-    const coldId = dispatch(current, 'owned:cold')
-    const coldRequest = await cold.promise
-    const historyIds = before.history.map(e => e.data.message.id)
-    for (const id of [...before.ids, ...historyIds]) assert.ok(id && coldRequest.ids.includes(id), `missing model history: ${id}`)
 
     // 只在观察端注入回执未知；真实收件、日志仍照常。未知不允许重投。
     const unknown = 'owned:unknown-receipt'
@@ -305,7 +361,8 @@ async function exercise(root, phase) {
     log('receipt-unknown', { sessionId: roleId, messageId: unknownId, disposition: 'no retry; journal reconciled' })
 
     const cancelled = AbortSignal.abort(new DOMException('fixture cancelled', 'AbortError'))
-    assert.throws(() => dispatch(current, 'owned:must-not-land', cancelled), { name: 'AbortError' })
+    const cancelledMessage = makeMessage('owned:must-not-land')
+    assert.throws(() => submit(current, cancelledMessage, cancelled), { name: 'AbortError' })
     const cancelId = dispatch(current, 'owned:cancel')
     await cancelling.promise
     assert.equal(cancel(current), true)
@@ -314,22 +371,23 @@ async function exercise(root, phase) {
       { kind: 'aborted', reason: { kind: 'hook', reason: 'fixture cancellation' } })
     assert.ok(isCurrent(current))
     assert.ok(isCurrent(sibling) && sibling.agent.status === 'running')
-    const events = current.agent.session.snapshotEvents()
-    assert.ok(!events.some(e => e.type === 'agent/inbox/spliced'
-      && e.data.inserted.some(m => textOf(m) === 'owned:must-not-land')))
     assert.deepEqual(workflowEvents(current.agent).map(e => e.data.id), [...before.ids, coldId, unknownId, cancelId])
-    assert.ok(!requests.some(r => r.prompt === 'owned:must-not-land'))
     assert.deepEqual(generations.filter(agent => agent.id === roleId), [current.agent])
     log('cancel', { sessionId: roleId, turn: cancelTurn, siblingSessionId: siblingId, siblingStatus: sibling.agent.status })
     await current.dispose()
     assert.equal(ctx.agents.get(roleId), undefined)
     assert.ok(isCurrent(sibling) && sibling.agent.status === 'running')
-    log('cold-after-restart', { previousPid: before.pid, pid: process.pid, sessionId: roleId, generation: generationOf(current),
-      preserved: before.ids, preservedAssistantAndToolIds: historyIds,
-      timedOutSetup: 'resume rejected; no publication or late dispatch', siblingStatus: sibling.agent.status })
     releaseNeighbor.resolve()
     await sibling.agent.whenIdle()
     verify(sibling, siblingMessage, 'owned:neighbor', firstRoute)
+    assertNotDelivered(expiredMessage, current, sibling, manager)
+    assertNotDelivered(cancelledMessage, current, sibling, manager)
+    assert.deepEqual(generations.filter(agent => agent.id === roleId), [current.agent])
+    assert.equal(expiredCommit, false)
+    log('cold-after-restart', { previousPid: before.pid, pid: process.pid, sessionId: roleId, generation: generationOf(current),
+      preservedBusiness: before.modelMessages.map(({ id, role }) => ({ id, role })), businessEventCount: before.journalEvents.length,
+      expiredMessageId: expiredMessage.id, overlap: 'SessionAlreadyOwnedError',
+      timedOutSetup: 'no late commit, publication, receipt, consumption or model input', siblingOutcome: 'completed' })
     await sibling.dispose()
   } finally {
     for (const [, release] of holds.values()) release.resolve()
@@ -337,35 +395,58 @@ async function exercise(root, phase) {
   }
 }
 
-async function main() {
-  if (process.send) return exercise(process.argv[3], process.argv[2])
-  assert.equal(process.argv.length, 2, 'run without arguments')
-  const root = await mkdtemp(join(tmpdir(), 'dsh-022-rc3-owned-'))
+async function runPhase(root, phase, control) {
+  const child = fork(fileURLToPath(import.meta.url), [phase, root, ...(control ? [control] : [])], { execArgv: [] })
+  const markers = []
+  child.on('message', marker => markers.push(marker))
+  let timedOut = false
+  const deadline = setTimeout(() => { timedOut = true; child.kill() }, control === 'timeout' ? 200 : 30_000)
   try {
-    for (const phase of ['before', 'after']) {
-      const child = fork(fileURLToPath(import.meta.url), [phase, root], { execArgv: [] })
-      const deadline = setTimeout(() => child.kill(), 30_000)
-      try {
-        const [code, signal] = await once(child, 'exit')
-        if (code !== 0 || signal) {
-          log('gate', { result: code === 1 ? 'FAIL' : 'INCONCLUSIVE', phase, code, signal })
-          process.exitCode = code === 1 ? 1 : 2
-          return
-        }
-      } finally {
-        clearTimeout(deadline)
-      }
+    const [code, signal] = await once(child, 'close')
+    const [marker] = markers
+    const proven = !timedOut && !signal && markers.length === 1
+    const result = proven && code === 0 && marker === 'phase-completed' ? 'PASS'
+      : proven && code === 1 && marker === 'host-assertion-failed' ? 'FAIL' : 'INCONCLUSIVE'
+    return { result, phase, code, signal, timedOut, markers }
+  } finally {
+    clearTimeout(deadline)
+  }
+}
+
+// 启动崩溃在分类器之外，模拟未捕获的入口异常（Node 通用 exit 1）。
+if (process.send && process.argv[4] === 'startup-crash') throw new Error('fixture unhandled startup control')
+
+async function main() {
+  if (process.send) {
+    const [, , phase, root, control] = process.argv
+    if (control === 'timeout') return delay(30_000)
+    if (control === 'no-evidence') return
+    await exercise(root, phase, control)
+    process.send('phase-completed')
+    return
+  }
+  const control = process.argv[2]
+  assert.ok(process.argv.length === (control ? 3 : 2) && (!control ||
+    ['host-assertion', 'startup-crash', 'no-evidence', 'timeout'].includes(control)), 'unknown probe control')
+  const root = await mkdtemp(join(tmpdir(), 'dsh-022-rc3-owned-'))
+  let verdict
+  try {
+    for (const phase of control ? ['before'] : ['before', 'after']) {
+      verdict = await runPhase(root, phase, control)
+      if (verdict.result !== 'PASS') break
     }
   } finally {
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
-  log('gate', { result: 'PASS', path: 'plugin-owned-role', host: '0.2.2-rc.3' })
+  log('gate', { ...verdict, path: 'plugin-owned-role', host: '0.2.2-rc.3', control })
+  process.exitCode = { PASS: 0, FAIL: 1, INCONCLUSIVE: 2 }[verdict.result]
 }
 
 try {
   await main()
 } catch (error) {
-  const failedCheck = hostReady && error instanceof assert.AssertionError
+  const failedCheck = process.send && hostReady && error instanceof assert.AssertionError
+  if (failedCheck) process.send('host-assertion-failed')
   console.error(failedCheck ? 'FAIL:' : 'INCONCLUSIVE:', error)
   process.exitCode = failedCheck ? 1 : 2
 }
